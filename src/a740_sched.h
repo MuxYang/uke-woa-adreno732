@@ -144,9 +144,11 @@
 
 /* Responsive 120 Hz DCVS tuning constants (shared between hw.c & host unit tests) */
 #define A740_DEVFREQ_POLL_MS                20u
-#define A740_THERMAL_PASSIVE_POLL_MS        250u
+#define A740_DCVS_COOLDOWN_POLL_MS          500u
+#define A740_DCVS_WAIT_INFINITE             0xFFFFFFFFu
+#define A740_THERMAL_PASSIVE_POLL_MS        100u
 #define A740_THERMAL_HOT_POLL_MS           100u
-#define A740_DCVS_DOWNSCALE_HOLD_TICKS      3u
+#define A740_DCVS_DOWNSCALE_HOLD_TICKS      12u
 #define A740_DCVS_ACTIVE_FLOOR_MS           200u
 #ifdef ADRENO_TARGET_UKE
 #define A740_DCVS_ACTIVE_FLOOR_OPP          2u /* 500 MHz */
@@ -157,8 +159,13 @@
 #define A740_GPU_TRIP1_MC                   90000
 #define A740_GPU_TRIP_HYST_MC               2000
 #define A740_GPU_TREND_DEADBAND_MC          1000
+#ifdef ADRENO_TARGET_UKE
+#define A740_GPU_TRIP0_MAX_COOL             6u   /* Hold >= 500 MHz (OPP2) floor below 90C hot trip (9 OPPs: 0..8) */
+#define A740_GPU_MAX_COOL_STATE             8u   /* Full 255 MHz (OPP0) safety floor at >= 90C hot trip */
+#else
 #define A740_GPU_TRIP0_MAX_COOL             4u   /* Hold >= 401 MHz floor below 90C hot trip */
 #define A740_GPU_MAX_COOL_STATE             7u   /* Full 220 MHz safety floor at >= 90C hot trip */
+#endif
 #define A740_INACTIVE_PERIOD_MS             600u
 #define A740_DFSO_UPTHRESHOLD               28ULL
 #define A740_DFSO_DOWNDIFFERENTIAL          10ULL
@@ -168,6 +175,13 @@
 #define A740_DCVS_WAKE_BOOST_OPP_IDX        4u   /* OPP4 = 475 MHz floor */
 #endif
 #define A740_DCVS_WAKE_BOOST_MS             120u /* 120 ms interactive gesture boost */
+
+/* Exact Linux mainline drivers/gpu/drm/msm hangcheck & cross-ring sync constants */
+#define A740_HANGCHECK_DEFAULT_PERIOD_MS    500u  /* DRM_MSM_HANGCHECK_DEFAULT_PERIOD */
+#define A740_HANGCHECK_PROGRESS_RETRIES     3u    /* DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
+#define A740_CROSS_RING_SYNC_TIMEOUT_MS     2000u /* WDDM TdrDelay / 4x hangcheck_period; non-wedging */
+#define A740_RBBM_INT_0_FAULT_MASK          ((1u << 1) | (1u << 4) | (1u << 9) | (1u << 11) | (1u << 23))
+#define A740_RBBM_STATUS_SHADER_ACTIVE_MASK 0x00E70480u /* TSE|RAS|UCHE|TP|SP|VSC|CCU|RB */
 
 /* Mainline include/soc/qcom/tcs.h BCM_TCS_CMD bitfields */
 #define A740_BCM_TCS_COMMIT_BIT             (1u << 30)
@@ -254,12 +268,6 @@ uint32_t A740EmitSetPseudoReg(uint32_t *out_dw,
                               uint32_t postamble_dwords);
 
 /* Account a submission or completion on a given priority ring */
-int A740PreemptCanSwitchCurRing(int need_progress, uint32_t entry_rptr,
-                                uint32_t entry_done, uint32_t cur_rptr,
-                                uint32_t cur_wptr, uint32_t cur_done,
-                                uint32_t min_dwords, uint32_t ring_mask);
-int A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw, uint32_t br_rptr,
-                              uint32_t bv_rptr, uint32_t hw_wptr, uint32_t ring_mask);
 void A740SchedOnSubmit(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence);
 void A740SchedOnComplete(A740_SCHED_STATE *s, uint32_t prio, uint32_t fence);
 
@@ -271,6 +279,47 @@ int  A740SchedBeginPreempt(A740_SCHED_STATE *s, uint32_t target_ring);
 int  A740SchedMarkPending(A740_SCHED_STATE *s);
 int  A740SchedCompletePreempt(A740_SCHED_STATE *s);
 void A740SchedFaultPreempt(A740_SCHED_STATE *s);
+
+/* Guard against back-to-back A->B->A preemption before freshly restored ring B has
+ * executed CP_SET_PSEUDO_REG (which arms SQE's NON_SECURE_SAVE_ADDR for ring B). */
+#define A740_PREEMPT_MIN_DW_PLAIN 20u /* SYNC|BR (2) + CP_SET_PSEUDO_REG (13) + CP_SET_AMBLE (4) + 1 */
+#define A740_PREEMPT_MIN_DW_SMMU  54u /* SYNC|BR (2) + CP_SMMU_TABLE_UPDATE (33) + pseudo/amble (17) + 2 */
+int  A740PreemptCanSwitchCurRing(int need_progress,
+                                 uint32_t entry_rptr,
+                                 uint32_t entry_done,
+                                 uint32_t cur_rptr,
+                                 uint32_t cur_wptr,
+                                 uint32_t cur_done,
+                                 uint32_t min_dwords,
+                                 uint32_t ring_mask);
+
+/* Detect A740 BR/BV yield-crossing preemption hazard (prevents CP_OPCODE_ERROR_BV 0x2000):
+ * returns 1 if writing CP_CONTEXT_SWITCH_CNTL.STOP=1 right now could split BV past a
+ * non-terminal CP_CONTEXT_SWITCH_YIELD while BR yields out and switches CP_RB_BASE. */
+int  A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw,
+                                uint32_t br_rptr,
+                                uint32_t bv_rptr,
+                                uint32_t hw_wptr,
+                                uint32_t ring_mask);
+
+/* Detect A740 SQE quirk where RB_BASE already switched to next_ring and next_ring
+ * executed past rec[next]->rptr (or has been idle on next_ring >= 2 ms) while
+ * CP_CONTEXT_SWITCH_CNTL.STOP remained latched at 1 with zero error. */
+int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                      uint64_t next_rbase,
+                                      uint32_t ctx_cntl,
+                                      uint32_t rec_err,
+                                      uint32_t hw_rptr,
+                                      uint32_t hw_wptr,
+                                      uint32_t rec_next_rptr,
+                                      uint32_t rbbm_status,
+                                      uint64_t elapsed_ms,
+                                      uint32_t ring_mask);
+
+/* Pick target GICD_IROUTER affinity when self-healing a wedged SM8550 GIC-600 SPI:
+ * always anchor to boot CPU0 (MPIDR=0, never parked on SM8550 Windows ARM64 and matches
+ * Windows HAL's static GSIV 0x14C interrupt affinity). */
+uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr);
 
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz);
@@ -368,6 +417,19 @@ const char *A740DecodeFaultBlock(uint32_t fsynr1_mid, uint32_t uche_client_pf);
 int      A740DcvsShouldWakeBoost(int gpu_inactive, uint32_t cur_opp_idx,
                                  uint64_t idle_gap_ms, uint32_t poll_ms);
 uint64_t A740DcvsWakeBoostMinHz(uint64_t base_opp_hz, uint64_t min_floor_hz);
+uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
+                               int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending);
+
+/* Mainline Linux msm_gpu.c hangcheck_handler() + a6xx_gpu.c a6xx_progress():
+ * Returns 1 to grant one extra 500ms hangcheck window (up to A740_HANGCHECK_PROGRESS_RETRIES)
+ * when GPU has zero fault bits and is demonstrably making forward CP or shader progress. */
+int      A740HangcheckShouldExtend(uint32_t prev_done_fence, uint32_t cur_done_fence,
+                                   uint32_t prev_rptr, uint32_t cur_rptr,
+                                   uint64_t prev_ib1_base, uint64_t cur_ib1_base,
+                                   uint32_t prev_ib1_rem, uint32_t cur_ib1_rem,
+                                   uint64_t prev_busy_cycles, uint64_t cur_busy_cycles,
+                                   uint32_t rbbm_status, uint32_t rbbm_int0, uint32_t cp_int,
+                                   uint32_t retries_used);
 
 /* O(1) Munmap hash bucket combiner (power-of-two mask, e.g. 1023) */
 uint32_t A740MapHashBucket(uint64_t proc_key, uint64_t user_va, uint32_t bucket_mask);

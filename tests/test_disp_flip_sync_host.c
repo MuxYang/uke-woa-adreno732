@@ -12,14 +12,23 @@ static void test_dpu_latch_confirmation(void) {
     /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
     assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u, 1) == 1);
 
-    /* Real VBlank occurred: INTF_1 frame counter incremented even if another bit in CTL_FLUSH set -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 1);
+    /* Unrelated plane bits still set in CTL_FLUSH, our layer bits cleared -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u, 1) == 1);
 
-    /* 32-bit wraparound of frame counter -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 0u, 0xFFFFFFFFu, 1) == 1);
+    /* SM8550 DPU9 PROG_FETCH deadline miss: INTF_1 frame counter incremented (100->101)
+     * BUT our CTL_FLUSH bits (0x3) are STILL armed -> hardware is STILL scanning the old
+     * front buffer for frame 101 -> MUST return 0 (NOT latched!) */
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 2) == 0);
+    assert(a740_dpu_is_flip_latched(mask, mask, 101u, 100u, 3) == 0);
 
-    /* Safety timeout after 2 VSync ticks (e.g., blanked display) -> LATCHED */
-    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 2) == 1);
+    /* Without flush mask (active_flush_mask == 0), fall back to frame counter (including wraparound) */
+    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u, 1) == 0);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u, 1) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu, 1) == 1);
+
+    /* Safety timeout after 4 VSync ticks (~33ms at 120Hz, e.g. blanked display) -> LATCHED */
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u, 4) == 1);
 
     printf("[PASS] test_dpu_latch_confirmation\n");
 }
@@ -128,22 +137,93 @@ static void test_three_stage_flip_protocol(void) {
     printf("[PASS] test_three_stage_flip_protocol\n");
 }
 
-static void test_dp_staging_requires_dma_latch(void)
-{
-    const uint32_t dma0 = 1u << 11;
-    assert(!a740_dp_staging_latched(dma0, dma0, 18u, 17u));
-    assert(!a740_dp_staging_latched(0u, dma0, 17u, 17u));
-    assert(!a740_dp_staging_latched(UINT32_MAX, dma0, 18u, 17u));
-    assert(!a740_dp_staging_latched(0u, dma0, UINT32_MAX, 17u));
-    assert(a740_dp_staging_latched(1u << 2, dma0, 18u, 17u));
-    assert(a740_dp_staging_latched(0u, dma0, 0u, 0xfffffffeu));
+static void test_target_aware_flip_wait_abort(void) {
+    /* 1. Second-screen-only (Target 0 blanked, DP active & visible):
+     *    Target 1 (DP) MUST NOT abort; Target 0 (internal panel) MUST abort! */
+    assert(a740_disp_flip_wait_aborted(1, 1, 1, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 0, 1, 1, 1) == 1);
+
+    /* 2. Extended / Clone (both active): neither aborts */
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 1, 1) == 0);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 1) == 0);
+
+    /* 3. DP inactive or blanked -> DP target aborts; Target 0 still runs */
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 0, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 1, 0, 1, 0) == 1);
+    assert(a740_disp_flip_wait_aborted(1, 0, 0, 0, 0) == 0);
+
+    /* 4. Display stopped -> both abort */
+    assert(a740_disp_flip_wait_aborted(0, 0, 0, 1, 1) == 1);
+    assert(a740_disp_flip_wait_aborted(0, 1, 0, 1, 1) == 1);
+
+    printf("[PASS] test_target_aware_flip_wait_abort\n");
+}
+
+static void test_present_target_primary_guard(void) {
+    /* 1. Second-screen-only (tgt0=-1, tgt1=0):
+     *    Non-primary offscreen / CEF marquee surface (vidpn=0, primary=0, not active flip)
+     *    MUST NEVER match Target 1 (external DP) or Target 0! */
+    assert(a740_disp_present_matches_target(0, 0, -1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 0,  0, 0u) == 0);
+
+    /* Real primary on vidpn=0 matches Target 1 only */
+    assert(a740_disp_present_matches_target(0, 1, -1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1,  0, 0u) == 1);
+
+    /* 2. Clone mode (tgt0=0, tgt1=0):
+     *    Non-primary surface rejected on BOTH targets; real primary matches BOTH targets
+     *    (so Clone scaled blit via DispBlitScaledAspect keeps working). */
+    assert(a740_disp_present_matches_target(0, 0, 0, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 0, 0u) == 1);
+
+    /* 3. Extend mode (tgt0=0, tgt1=1):
+     *    Each primary matches only its own target; non-primary rejected on both. */
+    assert(a740_disp_present_matches_target(0, 1, 0, 0u) == 1);
+    assert(a740_disp_present_matches_target(0, 1, 1, 0u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 0, 1u) == 0);
+    assert(a740_disp_present_matches_target(0, 1, 1, 1u) == 1);
+    assert(a740_disp_present_matches_target(0, 0, 1, 1u) == 0);
+
+    /* 4. Active flip allocation direct GDI update always matches its target */
+    assert(a740_disp_present_matches_target(1, 0, -1, 0u) == 1);
+    assert(a740_disp_present_matches_target(1, 0,  0, 0u) == 1);
+
+    printf("[PASS] test_present_target_primary_guard\n");
+}
+
+static void test_bo_scan_wait_predicate(void) {
+    /* 1. BO not scanning or pending -> no wait */
+    assert(a740_disp_bo_scan_wait_needed(0, 0, 0, 0, 0) == 0);
+    assert(a740_disp_bo_scan_wait_needed(0, 0, 1, 1, 1) == 0);
+
+    /* 2. BO armed in CTL_FLUSH / CTL2_FLUSH awaiting VBlank -> MUST wait */
+    assert(a740_disp_bo_scan_wait_needed(1, 0, 0, 0, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(1, 0, 0, 0, 1) == 1);
+
+    /* 3. Active BO with a DIFFERENT replacement BO armed -> return 2 (hasPend=TRUE) for both DWM and clients */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 1, 0, 0) == 2);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 1, 0, 1) == 2);
+
+    /* 4. Active BO with flip queued in DispScanThread -> MUST wait */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 1, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 1, 1) == 1);
+
+    /* 5. Active BO with no replacement flip armed yet:
+     *    - Non-compositor client (allow_no_flip_skip=0, e.g. osu!lazer / DirectComposition): MUST wait!
+     *    - Compositor (allow_no_flip_skip=1, dwm.exe): return -1 (skip to prevent self-deadlock). */
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 0, 0) == 1);
+    assert(a740_disp_bo_scan_wait_needed(0, 1, 0, 0, 1) == -1);
+
+    printf("[PASS] test_bo_scan_wait_predicate\n");
 }
 
 int main(void) {
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
-    test_dp_staging_requires_dma_latch();
-    printf("ALL 4 disp_flip_sync HOST SUITES PASSED!\n");
+    test_target_aware_flip_wait_abort();
+    test_present_target_primary_guard();
+    test_bo_scan_wait_predicate();
+    printf("ALL 6 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

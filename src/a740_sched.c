@@ -196,6 +196,128 @@ void A740SchedFaultPreempt(A740_SCHED_STATE *s)
     s->preempt_faults++;
 }
 
+int A740PreemptCanSwitchCurRing(int need_progress,
+                                uint32_t entry_rptr,
+                                uint32_t entry_done,
+                                uint32_t cur_rptr,
+                                uint32_t cur_wptr,
+                                uint32_t cur_done,
+                                uint32_t min_dwords,
+                                uint32_t ring_mask)
+{
+    uint32_t cur_r, cur_w, advanced;
+
+    if (!need_progress) {
+        return 1;
+    }
+    if (cur_done != entry_done) {
+        return 1;
+    }
+    cur_r = cur_rptr & ring_mask;
+    cur_w = cur_wptr & ring_mask;
+    if (cur_r == cur_w) {
+        return 1;
+    }
+    advanced = (cur_r - (entry_rptr & ring_mask)) & ring_mask;
+    return (advanced >= min_dwords) ? 1 : 0;
+}
+
+int A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw,
+                               uint32_t br_rptr,
+                               uint32_t bv_rptr,
+                               uint32_t hw_wptr,
+                               uint32_t ring_mask)
+{
+    uint32_t br, bv, wp, yield_hdr;
+    uint32_t bv_ahead, rem, scan, i;
+
+    if (!ring_dw || ring_mask == 0u) {
+        return 0;
+    }
+    br = br_rptr & ring_mask;
+    bv = bv_rptr & ring_mask;
+    wp = hw_wptr & ring_mask;
+    yield_hdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+
+    if (br == wp) {
+        /* BR is parked at hw_wptr; ensure BV has also caught up to hw_wptr if active. */
+        if (bv != wp && bv != 0u && ((wp - bv) & ring_mask) <= 64u) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 1. BV has already stepped ahead of BR across a CP_CONTEXT_SWITCH_YIELD packet:
+     *    triggering STOP=1 now lets BR yield & swap CP_RB_BASE while BV fetches from the
+     *    new ring at the old offset (CP_OPCODE_ERROR_BV 0x2000). */
+    bv_ahead = (bv - br) & ring_mask;
+    if (bv_ahead > 0u && bv_ahead <= 64u) {
+        for (i = 0u; i < bv_ahead; i++) {
+            if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+                return 1;
+            }
+        }
+    }
+
+    /* 2. BR is within 24 dwords approaching a NON-TERMINAL CP_CONTEXT_SWITCH_YIELD
+     *    (another submit is already flushed past yield_end != hw_wptr), where an async
+     *    STOP=1 can land right between BV and BR crossing YIELD. */
+    rem = (wp - br) & ring_mask;
+    scan = (rem < 24u) ? rem : 24u;
+    for (i = 0u; i < scan; i++) {
+        if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
+            uint32_t yield_end = (br + i + 5u) & ring_mask;
+            if (yield_end != wp) {
+                return 1;
+            }
+        }
+    }
+
+    /* 3. BR just exited CP_CONTEXT_SWITCH_YIELD into the first 2 dwords of the next submit's
+     *    CP_THREAD_CONTROL(SYNC|BR) header (e.g. br == yield_end while wp > br). */
+    for (i = 5u; i <= 7u; i++) {
+        if (ring_dw[(br - i) & ring_mask] == yield_hdr) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
+                                     uint64_t next_rbase,
+                                     uint32_t ctx_cntl,
+                                     uint32_t rec_err,
+                                     uint32_t hw_rptr,
+                                     uint32_t hw_wptr,
+                                     uint32_t rec_next_rptr,
+                                     uint32_t rbbm_status,
+                                     uint64_t elapsed_ms,
+                                     uint32_t ring_mask)
+{
+    uint32_t r, w, rec_r;
+
+    if (hw_rbase == 0ULL || hw_rbase != next_rbase) {
+        return 0;
+    }
+    if ((ctx_cntl & A7XX_CP_CTX_SW_CNTL_STOP) == 0u ||
+        (ctx_cntl & 0x2u) != 0u || rec_err != 0u) {
+        return 0;
+    }
+    r = hw_rptr & ring_mask;
+    w = hw_wptr & ring_mask;
+    rec_r = rec_next_rptr & ring_mask;
+    /* NEVER clear STOP=0 while GPU is still busy or within the first 2 ms of a switch:
+     * A740 SQE prefetches 1-2 dwords on next_ring (advancing CP_RB_RPTR past rec[next]->rptr)
+     * BEFORE SMMU_INFO (TTBR0) and BV restore finish. Clearing STOP mid-switch aborts TTBR0/BV
+     * restore and triggers CP_OPCODE_ERROR. Require BOTH elapsed_ms >= 2 ms (100x normal 20 us
+     * switch) AND GPU completely idle ((rbbm_status & ~1u) == 0u) on next_ring. */
+    if (elapsed_ms >= 2ULL && (rbbm_status & ~1u) == 0u && (r != rec_r || r == w)) {
+        return 1;
+    }
+    return 0;
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
 #ifdef ADRENO_TARGET_UKE
@@ -937,94 +1059,6 @@ int A740GpuThermalStep(A740_GPU_THERMAL_STATE *st, int32_t peak_mc,
     return (st->trip0_active || st->cool_state > 0u) ? 1 : 0;
 }
 
-int A740PreemptCanSwitchCurRing(int need_progress,
-                                uint32_t entry_rptr,
-                                uint32_t entry_done,
-                                uint32_t cur_rptr,
-                                uint32_t cur_wptr,
-                                uint32_t cur_done,
-                                uint32_t min_dwords,
-                                uint32_t ring_mask)
-{
-    uint32_t cur_r, cur_w, advanced;
-
-    if (!need_progress) {
-        return 1;
-    }
-    if (cur_done != entry_done) {
-        return 1;
-    }
-    cur_r = cur_rptr & ring_mask;
-    cur_w = cur_wptr & ring_mask;
-    if (cur_r == cur_w) {
-        return 1;
-    }
-    advanced = (cur_r - (entry_rptr & ring_mask)) & ring_mask;
-    return (advanced >= min_dwords) ? 1 : 0;
-}
-
-int A740PreemptIsBvYieldHazard(const volatile uint32_t *ring_dw,
-                               uint32_t br_rptr,
-                               uint32_t bv_rptr,
-                               uint32_t hw_wptr,
-                               uint32_t ring_mask)
-{
-    uint32_t br, bv, wp, yield_hdr;
-    uint32_t bv_ahead, rem, scan, i;
-
-    if (!ring_dw || ring_mask == 0u) {
-        return 0;
-    }
-    br = br_rptr & ring_mask;
-    bv = bv_rptr & ring_mask;
-    wp = hw_wptr & ring_mask;
-    yield_hdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
-
-    if (br == wp) {
-        /* BR is parked at hw_wptr; ensure BV has also caught up to hw_wptr if active. */
-        if (bv != wp && bv != 0u && ((wp - bv) & ring_mask) <= 64u) {
-            return 1;
-        }
-        return 0;
-    }
-
-    /* 1. BV has already stepped ahead of BR across a CP_CONTEXT_SWITCH_YIELD packet:
-     *    triggering STOP=1 now lets BR yield & swap CP_RB_BASE while BV fetches from the
-     *    new ring at the old offset (CP_OPCODE_ERROR_BV 0x2000). */
-    bv_ahead = (bv - br) & ring_mask;
-    if (bv_ahead > 0u && bv_ahead <= 64u) {
-        for (i = 0u; i < bv_ahead; i++) {
-            if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
-                return 1;
-            }
-        }
-    }
-
-    /* 2. BR is within 24 dwords approaching a NON-TERMINAL CP_CONTEXT_SWITCH_YIELD
-     *    (another submit is already flushed past yield_end != hw_wptr), where an async
-     *    STOP=1 can land right between BV and BR crossing YIELD. */
-    rem = (wp - br) & ring_mask;
-    scan = (rem < 24u) ? rem : 24u;
-    for (i = 0u; i < scan; i++) {
-        if (ring_dw[(br + i) & ring_mask] == yield_hdr) {
-            uint32_t yield_end = (br + i + 5u) & ring_mask;
-            if (yield_end != wp) {
-                return 1;
-            }
-        }
-    }
-
-    /* 3. BR just exited CP_CONTEXT_SWITCH_YIELD into the first 2 dwords of the next submit's
-     *    CP_THREAD_CONTROL(SYNC|BR) header (e.g. br == yield_end while wp > br). */
-    for (i = 5u; i <= 7u; i++) {
-        if (ring_dw[(br - i) & ring_mask] == yield_hdr) {
-            return 1;
-        }
-    }
-
-    return 0;
-}
-
 uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
                                     uint32_t ceiling, uint64_t since_submit_ms,
                                     uint32_t *down_streak)
@@ -1039,5 +1073,56 @@ uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
     }
     if (++*down_streak < A740_DCVS_DOWNSCALE_HOLD_TICKS) return current;
     *down_streak = 0u;
-    return requested;
+    return requested < current - 1u ? current - 1u : requested;
+}
+
+uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
+                               int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending)
+{
+    if (wake_boost_pending != 0) {
+        return 0u;
+    }
+    if (!hw_ready || hw_wedged || active_fstate != 0u || gpu_inactive != 0) {
+        /* If GPU is cooling down from thermal throttling while healthy, check every 500 ms until cool=0;
+         * otherwise sleep indefinitely (0 Hz wakeups) until next submission or F0 resume wakes g_DcvsWakeEvent! */
+        if (hw_ready && !hw_wedged && gpu_cool_state > 0u) {
+            return A740_DCVS_COOLDOWN_POLL_MS;
+        }
+        return A740_DCVS_WAIT_INFINITE;
+    }
+    return A740_DEVFREQ_POLL_MS;
+}
+
+uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr)
+{
+    (void)cur_router;
+    (void)cur_mpidr;
+    return 0ULL;
+}
+
+int A740HangcheckShouldExtend(uint32_t prev_done_fence, uint32_t cur_done_fence,
+                              uint32_t prev_rptr, uint32_t cur_rptr,
+                              uint64_t prev_ib1_base, uint64_t cur_ib1_base,
+                              uint32_t prev_ib1_rem, uint32_t cur_ib1_rem,
+                              uint64_t prev_busy_cycles, uint64_t cur_busy_cycles,
+                              uint32_t rbbm_status, uint32_t rbbm_int0, uint32_t cp_int,
+                              uint32_t retries_used)
+{
+    if (retries_used >= A740_HANGCHECK_PROGRESS_RETRIES) {
+        return 0;
+    }
+    if (cp_int != 0u || (rbbm_int0 & A740_RBBM_INT_0_FAULT_MASK) != 0u) {
+        return 0;
+    }
+    if (cur_done_fence != prev_done_fence) {
+        return 1;
+    }
+    if (cur_rptr != prev_rptr || cur_ib1_base != prev_ib1_base || cur_ib1_rem != prev_ib1_rem) {
+        return 1;
+    }
+    if ((rbbm_status & A740_RBBM_STATUS_SHADER_ACTIVE_MASK) != 0u &&
+        cur_busy_cycles > prev_busy_cycles) {
+        return 1;
+    }
+    return 0;
 }

@@ -26,7 +26,7 @@ typedef struct {
 
 static inline int A740VblankResourcePair(unsigned count, int exclusiveLevel, int reversed)
 {
-    return count == 2 && exclusiveLevel && !reversed;
+    return count >= 2u && exclusiveLevel && !reversed;
 }
 
 static inline uint32_t A740VblankPending(uint32_t status, uint32_t enabled, uint32_t owned)

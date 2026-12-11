@@ -77,6 +77,16 @@ static void test_dcvs_wake_boost_policy(void) {
     assert(A740DcvsWakeBoostMinHz(401000000ULL, 475000000ULL) == 802000000ULL);
     assert(A740DcvsWakeBoostMinHz(0ULL, 475000000ULL) == 475000000ULL);
 
+    /* DCVS idle / screen-off zero-wakeup sleep policy */
+    assert(A740DcvsComputeWaitMs(1, 0, 0u, 0, 0u, 0) == A740_DEVFREQ_POLL_MS);        /* Active F0 rendering -> 20 ms */
+    assert(A740DcvsComputeWaitMs(1, 0, 0u, 1, 0u, 0) == A740_DCVS_WAIT_INFINITE);     /* Idle GPU, cool -> 0 Hz sleep */
+    assert(A740DcvsComputeWaitMs(1, 0, 2u, 0, 0u, 0) == A740_DCVS_WAIT_INFINITE);     /* Screen-off F2, cool -> 0 Hz sleep */
+    assert(A740DcvsComputeWaitMs(1, 0, 0u, 1, 3u, 0) == A740_DCVS_COOLDOWN_POLL_MS);  /* Idle GPU, still hot -> 500 ms cooldown */
+    assert(A740DcvsComputeWaitMs(1, 0, 2u, 1, 2u, 0) == A740_DCVS_COOLDOWN_POLL_MS);  /* F2, still hot -> 500 ms cooldown */
+    assert(A740DcvsComputeWaitMs(1, 0, 0u, 1, 0u, 1) == 0u);                          /* Pending wake-boost -> immediate re-tick */
+    assert(A740DcvsComputeWaitMs(0, 0, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW not ready -> 0 Hz sleep */
+    assert(A740DcvsComputeWaitMs(1, 1, 0u, 0, 3u, 0) == A740_DCVS_WAIT_INFINITE);     /* HW wedged -> 0 Hz sleep */
+
     printf("[PASS] test_dcvs_wake_boost_policy\n");
 }
 
@@ -647,6 +657,144 @@ static void test_preempt_progress_and_bv_crossing(void)
     puts("[PASS] test_preempt_progress_and_bv_crossing");
 }
 
+static void test_preempt_entry_progress_guard(void) {
+    const uint32_t mask = 8191u; /* 8192-dword ring */
+
+    /* 1. When need_progress == 0, switching is always allowed */
+    assert(A740PreemptCanSwitchCurRing(0, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 2. Exact Crash #3 scenario (0->2->0 at 0 dwords executed on RING[2]): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Still inside CP_SMMU_TABLE_UPDATE + CP_SET_PSEUDO_REG (< 54 dw): MUST defer! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 35u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 53u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 0);
+    /* Past CP_SET_PSEUDO_REG (inside IB1 at +60 dw): ALLOWED! */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 54u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u + 60u, 0x0baau, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 3. Plain submit without CP_SMMU_TABLE_UPDATE (IB1 starts at +27 dw >= 20 dw) */
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 19u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 0x137du, 61470u, 0x137du + 20u, 0x13beu, 61470u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1);
+
+    /* 4. Ring wrap-around across 8192-dword boundary */
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8185u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 0);
+    assert(A740PreemptCanSwitchCurRing(1, 8180u, 100u, 8u, 40u, 100u,
+                                       A740_PREEMPT_MIN_DW_PLAIN, mask) == 1); /* 12 + 8 = 20 dw */
+
+    /* 5. Fence completed (cur_done != entry_done) OR ring drained (cur_rptr == cur_wptr) -> ALLOWED */
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0baau, 61471u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+    assert(A740PreemptCanSwitchCurRing(1, 0x0b44u, 61468u, 0x0b44u, 0x0b44u, 61468u,
+                                       A740_PREEMPT_MIN_DW_SMMU, mask) == 1);
+
+    /* 6. A740 stuck STOP=1 detector: exact Crash #4 (hwRbBase==Ring0, rptr=0x37a != rec.r=0x318, cntl=1) */
+    {
+        const uint64_t r0 = 0x0001ff8000200000ULL;
+        const uint64_t r2 = 0x0001ff8000210000ULL;
+        /* Still on outgoing Ring 2 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r2, r0, 0x1u, 0u, 0x1191u, 0x11f7u, 0x318u, 0x800005u, 10ULL, mask) == 0);
+        /* Mid-switch on Ring 0 at t=0ms (even if SQE prefetched 2 dw past rec.r while GPU is busy!) -> MUST NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x37au, 0x318u, 0x800005u, 0ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 0ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x1ac1u, 0x1b21u, 0x1abfu, 0x800005u, 5ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 0ULL, mask) == 0);
+        /* Exact Crash #4: Ring 0 already executed 0x318->0x37a and parked IDLE for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 2ULL, mask) == 1);
+        /* Ring 0 idle at rptr==wptr for >= 2ms -> MUST clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 0u, 0x318u, 0x318u, 0x318u, 0x1u, 2ULL, mask) == 1);
+        /* Fault bit (0x2) or rec_err != 0 -> must NOT clear STOP */
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x3u, 0u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+        assert(A740PreemptIsHwAlreadyOnNextRing(r0, r0, 0x1u, 1u, 0x37au, 0x37au, 0x318u, 0x1u, 10ULL, mask) == 0);
+    }
+
+    /* 7. SM8550 GIC-600 SPI 300 self-heal router policy (always anchor to boot CPU0) */
+    assert(A740GicPickHealRouter(0ULL, 0x81000400ULL) == 0ULL);          /* Never bounce off CPU0 */
+    assert(A740GicPickHealRouter(0ULL, 0x81000000ULL) == 0ULL);          /* Stay on CPU0 */
+    assert(A740GicPickHealRouter(0x00000400ULL, 0x81000600ULL) == 0ULL); /* Drifted -> restore CPU0 */
+    assert(A740GicPickHealRouter(0x000000AB00000700ULL, 0ULL) == 0ULL);  /* Remote affinity -> restore CPU0 */
+
+    /* 8. A740 BR/BV yield-crossing hazard detector (prevents CP_OPCODE_ERROR_BV 0x2000) */
+    {
+        static uint32_t ring[8192];
+        const uint32_t yieldHdr = A740Pm4Type7(A740_CP_CONTEXT_SWITCH_YIELD, 4u);
+        memset(ring, 0, sizeof(ring));
+        /* Replay exact v1.4.0 crash layout on RING[2]:
+         * [04e5..04e9] = CP_CONTEXT_SWITCH_YIELD (ends at 0x04ea)
+         * [04ea..054b] = next submit (CP_THREAD_CONTROL SYNC|BR at 0x04ea..0x04eb) */
+        ring[0x04e5u] = yieldHdr;
+        ring[0x04eau] = A740Pm4Type7(A740_CP_THREAD_CONTROL, 1u);
+        ring[0x04ebu] = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+
+        /* (a) Exact crash point: BR at 0x04ea, BV at 0x04eb, wptr at 0x054c -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04ebu, 0x054cu, mask) == 1);
+        /* (b) BV already crossed YIELD ahead of BR (BR at 0x04e3, BV at 0x04ea) -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04e3u, 0x04eau, 0x054cu, mask) == 1);
+        /* (c) BR approaching NON-TERMINAL YIELD (within 24 dw, wptr 0x054c != 0x04ea) -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04d8u, 0x04d8u, 0x054cu, mask) == 1);
+        /* (d) BR approaching TERMINAL YIELD (wptr == yield_end == 0x04ea) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04d8u, 0x04d8u, 0x04eau, mask) == 0);
+        /* (e) Ring completely idle at wptr (br == bv == wp == 0x04ea) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04eau, 0x04eau, mask) == 0);
+        /* (f) BR parked at wptr while BV still catching up -> MUST defer */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04eau, 0x04e6u, 0x04eau, mask) == 1);
+        /* (g) BR & BV inside IB1 far from YIELD (>24 dw away) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04b0u, 0x04b4u, 0x054cu, mask) == 0);
+        /* (h) BR & BV cleanly past submit header (0x04f5, >7 dw past YIELD) -> SAFE */
+        assert(A740PreemptIsBvYieldHazard(ring, 0x04f5u, 0x04f5u, 0x054cu, mask) == 0);
+
+        /* (i) Wrap-around across 8191 -> 0 boundary */
+        memset(ring, 0, sizeof(ring));
+        ring[8190u] = yieldHdr; /* yield_end = (8190 + 5) & 8191 = 3 */
+        assert(A740PreemptIsBvYieldHazard(ring, 8188u, 4u, 60u, mask) == 1);  /* BV crossed wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 8180u, 8180u, 60u, mask) == 1); /* Non-terminal wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 8180u, 8180u, 3u, mask) == 0);  /* Terminal wrapped YIELD */
+        assert(A740PreemptIsBvYieldHazard(ring, 3u, 4u, 60u, mask) == 1);      /* Just exited wrapped YIELD */
+    }
+
+    printf("[PASS] test_preempt_entry_progress_guard\n");
+}
+
+static void test_mainline_hangcheck_progress_policy(void) {
+    /* 1. Exact VolumeShaderBM long-draw scenario: rptr/ib1 constant while SP/TP/RB active
+     *    (status=0x00e704e7) and busyCycles advancing -> grant up to 3 progress retries */
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 100000ULL, 9600000ULL, 0x00e704e7u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 9600000ULL, 19200000ULL, 0x00e704e7u, 0u, 0u, 2u) == 1);
+    /* Retry cap enforced (retries_used == 3 == DRM_MSM_HANGCHECK_PROGRESS_RETRIES) -> recover */
+    assert(A740HangcheckShouldExtend(11825u, 11825u, 0xe8du, 0xe8du, 0xb280000ULL, 0xb280000ULL,
+                                     0u, 0u, 19200000ULL, 28800000ULL, 0x00e704e7u, 0u, 0u, 3u) == 0);
+
+    /* 2. Linux mainline a6xx_progress() CP progress: rptr / ib1_base / ib1_rem / done_fence */
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x20u, 0x1000ULL, 0x1000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x2000ULL, 0u, 0u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 64u, 32u, 0ULL, 0ULL, 0u, 0u, 0u, 0u) == 1);
+
+    /* 3. Truly hung GPU (no CP progress, busyCycles stalled) -> immediate recovery (0 extra delay) */
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 5000ULL, 5000ULL, 0x00e704e7u, 0u, 0u, 0u) == 0);
+    /* Idle shader status with busyCycles drift -> no extend */
+    assert(A740HangcheckShouldExtend(100u, 100u, 0x10u, 0x10u, 0x1000ULL, 0x1000ULL, 0u, 0u, 5000ULL, 6000ULL, 0u, 0u, 0u, 0u) == 0);
+
+    /* 4. Hardware fault bit set -> NEVER extend, recover immediately even if counters moved */
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, (1u << 4), 0u, 0u) == 0);
+    assert(A740HangcheckShouldExtend(100u, 101u, 0x10u, 0x20u, 0x1000ULL, 0x2000ULL, 64u, 32u, 5000ULL, 9000ULL, 0x00e704e7u, 0u, 0x2000u, 0u) == 0);
+
+    assert(A740_CROSS_RING_SYNC_TIMEOUT_MS == 2000u);
+    printf("[PASS] test_mainline_hangcheck_progress_policy\n");
+}
+
 int main(void) {
     test_preempt_progress_and_bv_crossing();
     test_dcvs_wake_boost_policy();
@@ -657,6 +805,8 @@ int main(void) {
     test_sm7675_llcc_v50_activation();
     test_gmu_bw_tbl_vote_x_and_acd();
     test_dpu9_sspp_unpack_pattern();
-    printf("ALL 9 mainline_perf + LLCC (SM8550+SM7675) + GMU BW/ACD + SSPP HOST SUITES PASSED!\n");
+    test_preempt_entry_progress_guard();
+    test_mainline_hangcheck_progress_policy();
+    printf("ALL 10 mainline_perf + LLCC + GMU BW/ACD + SSPP + PREEMPT + HANGCHECK HOST SUITES PASSED!\n");
     return 0;
 }

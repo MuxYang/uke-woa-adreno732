@@ -28,6 +28,12 @@
 #define TOPAZGPU_NR_MUNMAP                  0x1002
 #define TOPAZGPU_NR_GEM_BY_IOVA             0x1003
 #define TOPAZGPU_NR_SCANOUT_HINT            0x1004
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE       0x1005
+
+struct topazgpu_wait_scanout_idle {
+    unsigned handle;
+    unsigned timeout_ms;
+};
 
 struct topazgpu_version {
     int major, minor, patch;

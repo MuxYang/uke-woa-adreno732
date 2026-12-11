@@ -6,6 +6,8 @@
 #include "disp_vblank.h"
 #include "a740_power_ioctl.h"
 
+#include "disp_mpo.h"
+
 /* Official WDK 10.0.26100 structs from d3dkmdt.h (DXGK_NODE_PERFDATA, DXGK_ADAPTER_PERFDATA,
  * DXGK_ADAPTER_PERFDATACAPS, DXGK_GPUVERSION) — zero hand-packed layout mismatches! */
 
@@ -235,7 +237,11 @@ static BOOLEAN TgHasDpuLine(PDXGKRNL_INTERFACE Dxgk)
     ULONG count = 0;
     ULONG vectors[2] = { 0, 0 };
     ULONG levels[2] = { 0, 0 };
-    BOOLEAN exclusiveLevelPair = TRUE;
+    BOOLEAN kgslExclLevel = FALSE;
+    BOOLEAN dpuExclLevel = FALSE;
+    BOOLEAN dpuMatched = FALSE;
+    BOOLEAN reversed = FALSE;
+    ULONG dpuIdx = 1u;
 
     if (Dxgk->DxgkCbGetDeviceInformation != NULL &&
         NT_SUCCESS(Dxgk->DxgkCbGetDeviceInformation(Dxgk->DeviceHandle, &info)) &&
@@ -247,13 +253,35 @@ static BOOLEAN TgHasDpuLine(PDXGKRNL_INTERFACE Dxgk)
             ULONG deviceBytes = 0;
             for (ULONG j = 0; j < list->Count; ++j, ++desc) {
                 if (desc->Type == CmResourceTypeInterrupt) {
-                    if (count < RTL_NUMBER_OF(vectors)) {
-                        vectors[count] = desc->u.Interrupt.Vector;
-                        levels[count] = desc->u.Interrupt.Level;
-                        exclusiveLevelPair = exclusiveLevelPair &&
-                            (desc->Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) == 0 &&
-                            (desc->ShareDisposition == CmResourceShareDeviceExclusive ||
-                             desc->ShareDisposition == CmResourceShareDriverExclusive);
+                    ULONG vec = desc->u.Interrupt.Vector;
+                    ULONG lvl = desc->u.Interrupt.Level;
+                    BOOLEAN isExclLevel =
+                        (desc->Flags & (CM_RESOURCE_INTERRUPT_MESSAGE | CM_RESOURCE_INTERRUPT_LATCHED)) == 0 &&
+                        (desc->ShareDisposition == CmResourceShareDeviceExclusive ||
+                         desc->ShareDisposition == CmResourceShareDriverExclusive);
+                    if (count == 0u) {
+                        vectors[0] = vec;
+                        levels[0] = lvl;
+                        kgslExclLevel = isExclLevel;
+                        if (vec == UKE_DPU_GSI || lvl == UKE_DPU_GSI) {
+                            reversed = TRUE;
+                        }
+                    } else {
+                        if (vec == UKE_KGSL_GSI || lvl == UKE_KGSL_GSI) {
+                            reversed = TRUE;
+                        }
+                        if (vec == UKE_DPU_GSI || lvl == UKE_DPU_GSI) {
+                            vectors[1] = vec;
+                            levels[1] = lvl;
+                            dpuExclLevel = isExclLevel;
+                            dpuMatched = TRUE;
+                            dpuIdx = count;
+                        } else if (!dpuMatched && count == 1u) {
+                            vectors[1] = vec;
+                            levels[1] = lvl;
+                            dpuExclLevel = isExclLevel;
+                            dpuIdx = 1u;
+                        }
                     }
                     ++count;
                 } else if (desc->Type == CmResourceTypeDeviceSpecific) {
@@ -264,20 +292,24 @@ static BOOLEAN TgHasDpuLine(PDXGKRNL_INTERFACE Dxgk)
         }
     }
 
-    /* HAL translation can replace GSI with a system vector and IRQL. Check the
-     * _CRS order if either identity survives translation; otherwise require
-     * the exact two exclusive level descriptors on this Uke-only adapter. */
-    BOOLEAN reversed = vectors[0] == UKE_DPU_GSI || levels[0] == UKE_DPU_GSI ||
-                       vectors[1] == UKE_KGSL_GSI || levels[1] == UKE_KGSL_GSI;
+    /* HAL translation can replace GSI with a system vector and IRQL. Allow >= 2
+     * _CRS interrupts (locating DPU by GSI or fallback index 1) as long as KGSL
+     * and DPU descriptors are exclusive level-triggered and not reversed. */
+    BOOLEAN exclusiveLevelPair = (count >= 2u) && kgslExclLevel && dpuExclLevel;
     BOOLEAN dpuLine = A740VblankResourcePair(count, exclusiveLevelPair, reversed) != 0;
-    LogPrint("StartDevice: translated IRQs=%u v0=0x%x/l0=0x%x v1=0x%x/l1=0x%x DPU=%u\n",
-             count, vectors[0], levels[0], vectors[1], levels[1], dpuLine ? 1u : 0u);
+    LogPrint("StartDevice: translated IRQs=%u dpuIdx=%u v0=0x%x/l0=0x%x vDpu=0x%x/lDpu=0x%x DPU=%u\n",
+             count, dpuIdx, vectors[0], levels[0], vectors[1], levels[1], dpuLine ? 1u : 0u);
     return dpuLine;
 #else
     UNREFERENCED_PARAMETER(Dxgk);
     return FALSE;
 #endif
 }
+
+#ifdef ADRENO_TARGET_UKE
+static VOID A740IoctlReset(VOID);
+static VOID A740IoctlShutdown(VOID);
+#endif
 
 static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGKRNL_INTERFACE Dxgk,
                               PULONG NumSources, PULONG NumChildren)
@@ -286,6 +318,9 @@ static NTSTATUS TgStartDevice(const PVOID Ctx, PDXGK_START_INFO StartInfo, PDXGK
     NTSTATUS st;
 
     UNREFERENCED_PARAMETER(StartInfo);
+#ifdef ADRENO_TARGET_UKE
+    A740IoctlReset();
+#endif
     MsmEnsureStarted();
     RtlCopyMemory(&a->Dxgk, Dxgk, sizeof(a->Dxgk));
     a->DpuLine = TgHasDpuLine(&a->Dxgk);
@@ -336,6 +371,9 @@ static NTSTATUS TgStopDevice(const PVOID Ctx)
     }
     HwBeginStop();
     DispStop();
+#ifdef ADRENO_TARGET_UKE
+    A740IoctlShutdown();
+#endif
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
@@ -410,12 +448,20 @@ static VOID TgDpcRoutine(const PVOID Ctx)
 NTSYSAPI NTSTATUS NTAPI ZwCancelIoFileEx(HANDLE FileHandle, PIO_STATUS_BLOCK Request,
                                        PIO_STATUS_BLOCK Result);
 
+typedef struct _A740_IOCTL_REQUEST A740_IOCTL_REQUEST;
+
 typedef struct {
+    KMUTEX InitLock;
     KEVENT Available;
+    KEVENT WorkReady;
+    KEVENT Stop;
+    PETHREAD ThreadObj;
+    A740_IOCTL_REQUEST * volatile PendingRequest;
+    volatile LONG Stopping;
     volatile LONG64 LastTimeout;
 } A740_IOCTL_SLOT;
 
-typedef struct {
+struct _A740_IOCTL_REQUEST {
     volatile LONG Owners;
     A740_IOCTL_SLOT *Slot;
     KEVENT Finished;
@@ -429,7 +475,7 @@ typedef struct {
     ULONG InputBytes;
     ULONG OutputBytes;
     UCHAR Data[ANYSIZE_ARRAY];
-} A740_IOCTL_REQUEST;
+};
 
 static A740_IOCTL_SLOT g_IoctlSlots[2];
 static PDRIVER_OBJECT g_IoctlDriver;
@@ -443,18 +489,19 @@ static VOID A740IoctlRelease(A740_IOCTL_REQUEST *Request, LONG Owner)
 }
 
 /* An I/O-manager-owned event signals completion of the asynchronous request.
- * The worker owns every address exposed to the lower stack until that signal.
- * IoCreateSystemThread keeps the KMD resident until the worker returns. */
-static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request)
+ * The persistent per-endpoint worker owns every address exposed to the lower
+ * stack until that signal, reusing both the system thread and completion event. */
+static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request, HANDLE Completed, PKEVENT LowerDone)
 {
     OBJECT_ATTRIBUTES oa;
     HANDLE file = NULL;
-    HANDLE completed = NULL;
-    PKEVENT lowerDone = NULL;
     NTSTATUS status;
 
     if (KeReadStateEvent(&Request->Abandoned)) {
         return STATUS_CANCELLED;
+    }
+    if (Completed == NULL || LowerDone == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     InitializeObjectAttributes(&oa, &Request->Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwCreateFile(&file, Request->Access | SYNCHRONIZE, &oa, &Request->IoStatus, NULL,
@@ -463,44 +510,129 @@ static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request)
         return status;
     }
 
-    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    status = ZwCreateEvent(&completed, EVENT_MODIFY_STATE | SYNCHRONIZE, &oa, NotificationEvent, FALSE);
-    if (NT_SUCCESS(status)) {
-        status = ObReferenceObjectByHandle(completed, SYNCHRONIZE, *ExEventObjectType, KernelMode,
-                                           (PVOID *)&lowerDone, NULL);
-        if (NT_SUCCESS(status)) {
-            if (KeReadStateEvent(&Request->Abandoned)) {
-                status = STATUS_CANCELLED;
-            } else {
-                status = ZwDeviceIoControlFile(file, completed, NULL, NULL, &Request->IoStatus,
-                                               Request->Code, Request->InputBytes ? Request->Data : NULL, Request->InputBytes,
-                                               Request->OutputBytes ? Request->Data : NULL, Request->OutputBytes);
-                if (status == STATUS_PENDING) {
-                    PVOID waits[] = { lowerDone, &Request->Abandoned };
-                    if (KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny, Executive, KernelMode,
-                                                 FALSE, NULL, NULL) == STATUS_WAIT_1) {
-                        (void)ZwCancelIoFileEx(file, &Request->IoStatus, &Request->CancelStatus);
-                        (void)KeWaitForSingleObject(lowerDone, Executive, KernelMode, FALSE, NULL);
-                    }
-                    status = Request->IoStatus.Status;
-                }
+    if (KeReadStateEvent(&Request->Abandoned)) {
+        status = STATUS_CANCELLED;
+    } else {
+        KeResetEvent(LowerDone);
+        status = ZwDeviceIoControlFile(file, Completed, NULL, NULL, &Request->IoStatus,
+                                       Request->Code, Request->InputBytes ? Request->Data : NULL, Request->InputBytes,
+                                       Request->OutputBytes ? Request->Data : NULL, Request->OutputBytes);
+        if (status == STATUS_PENDING) {
+            PVOID waits[] = { LowerDone, &Request->Abandoned };
+            if (KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny, Executive, KernelMode,
+                                         FALSE, NULL, NULL) == STATUS_WAIT_1) {
+                (void)ZwCancelIoFileEx(file, &Request->IoStatus, &Request->CancelStatus);
+                (void)KeWaitForSingleObject(LowerDone, Executive, KernelMode, FALSE, NULL);
             }
-            ObDereferenceObject(lowerDone);
+            status = Request->IoStatus.Status;
         }
-        ZwClose(completed);
     }
     ZwClose(file);
     return status;
 }
 
-static KSTART_ROUTINE A740IoctlWorker;
-static VOID A740IoctlWorker(PVOID Context)
+static KSTART_ROUTINE A740IoctlWorkerLoop;
+static VOID A740IoctlWorkerLoop(PVOID Context)
 {
-    A740_IOCTL_REQUEST *request = (A740_IOCTL_REQUEST *)Context;
-    request->Status = A740IoctlRun(request);
-    KeSetEvent(&request->Slot->Available, IO_NO_INCREMENT, FALSE);
-    KeSetEvent(&request->Finished, IO_NO_INCREMENT, FALSE);
-    A740IoctlRelease(request, A740_IOCTL_WORKER);
+    A740_IOCTL_SLOT *slot = (A740_IOCTL_SLOT *)Context;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE completed = NULL;
+    PKEVENT lowerDone = NULL;
+    PVOID waits[2] = { &slot->WorkReady, &slot->Stop };
+
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateEvent(&completed, EVENT_MODIFY_STATE | SYNCHRONIZE, &oa, NotificationEvent, FALSE))) {
+        if (!NT_SUCCESS(ObReferenceObjectByHandle(completed, SYNCHRONIZE, *ExEventObjectType, KernelMode,
+                                                  (PVOID *)&lowerDone, NULL))) {
+            ZwClose(completed);
+            completed = NULL;
+            lowerDone = NULL;
+        }
+    }
+
+    for (;;) {
+        NTSTATUS w = KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny,
+                                              Executive, KernelMode, FALSE, NULL, NULL);
+        A740_IOCTL_REQUEST *request =
+            (A740_IOCTL_REQUEST *)InterlockedExchangePointer((PVOID volatile *)&slot->PendingRequest, NULL);
+        if (request != NULL) {
+            request->Status = A740IoctlRun(request, completed, lowerDone);
+            KeSetEvent(&request->Finished, IO_NO_INCREMENT, FALSE);
+            A740IoctlRelease(request, A740_IOCTL_WORKER);
+            KeSetEvent(&slot->Available, IO_NO_INCREMENT, FALSE);
+        }
+        if (w == STATUS_WAIT_1) {
+            break;
+        }
+    }
+
+    if (lowerDone != NULL) {
+        ObDereferenceObject(lowerDone);
+    }
+    if (completed != NULL) {
+        ZwClose(completed);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS A740IoctlEnsureWorker(A740_IOCTL_SLOT *Slot)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    KeWaitForSingleObject(&Slot->InitLock, Executive, KernelMode, FALSE, NULL);
+    if (InterlockedCompareExchange(&Slot->Stopping, 0, 0) != 0) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else if (Slot->ThreadObj == NULL) {
+        OBJECT_ATTRIBUTES oa;
+        HANDLE thread = NULL;
+        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        status = IoCreateSystemThread(g_IoctlDriver, &thread, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                                      A740IoctlWorkerLoop, Slot);
+        if (NT_SUCCESS(status)) {
+            PETHREAD threadObj = NULL;
+            NTSTATUS refSt = ObReferenceObjectByHandle(thread, SYNCHRONIZE, *PsThreadType, KernelMode,
+                                                       (PVOID *)&threadObj, NULL);
+            ZwClose(thread);
+            if (NT_SUCCESS(refSt)) {
+                Slot->ThreadObj = threadObj;
+            } else {
+                KeSetEvent(&Slot->Stop, IO_NO_INCREMENT, FALSE);
+                status = refSt;
+            }
+        }
+    }
+    KeReleaseMutex(&Slot->InitLock, FALSE);
+    return status;
+}
+
+static VOID A740IoctlReset(VOID)
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
+        A740_IOCTL_SLOT *slot = &g_IoctlSlots[i];
+        KeWaitForSingleObject(&slot->InitLock, Executive, KernelMode, FALSE, NULL);
+        InterlockedExchange(&slot->Stopping, 0);
+        KeClearEvent(&slot->Stop);
+        KeReleaseMutex(&slot->InitLock, FALSE);
+    }
+}
+
+static VOID A740IoctlShutdown(VOID)
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
+        A740_IOCTL_SLOT *slot = &g_IoctlSlots[i];
+        PETHREAD threadObj = NULL;
+        KeWaitForSingleObject(&slot->InitLock, Executive, KernelMode, FALSE, NULL);
+        InterlockedExchange(&slot->Stopping, 1);
+        KeSetEvent(&slot->Stop, IO_NO_INCREMENT, FALSE);
+        threadObj = slot->ThreadObj;
+        slot->ThreadObj = NULL;
+        KeReleaseMutex(&slot->InitLock, FALSE);
+        if (threadObj != NULL) {
+            LARGE_INTEGER waitLimit;
+            waitLimit.QuadPart = -20000000LL; /* 2 s bounded wait to avoid StopDevice deadlock */
+            (void)KeWaitForSingleObject(threadObj, Executive, KernelMode, FALSE, &waitLimit);
+            ObDereferenceObject(threadObj);
+        }
+    }
 }
 
 static ULONGLONG A740IoctlNow(VOID)
@@ -532,6 +664,9 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || METHOD_FROM_CTL_CODE(Code) != METHOD_BUFFERED) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if (InterlockedCompareExchange(&slot->Stopping, 0, 0) != 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
     deadline = A740IoctlNow() + (ULONGLONG)timeoutMs * 10000u;
     status = A740IoctlWait(&slot->Available, deadline);
     if (status == STATUS_SUCCESS) {
@@ -559,13 +694,10 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
         KeInitializeEvent(&request->Finished, NotificationEvent, FALSE);
         KeInitializeEvent(&request->Abandoned, NotificationEvent, FALSE);
 
-        OBJECT_ATTRIBUTES oa;
-        HANDLE thread;
-        InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-        status = IoCreateSystemThread(g_IoctlDriver, &thread, SYNCHRONIZE, &oa, NULL, NULL,
-                                      A740IoctlWorker, request);
+        status = A740IoctlEnsureWorker(slot);
         if (NT_SUCCESS(status)) {
-            ZwClose(thread);
+            InterlockedExchangePointer((PVOID volatile *)&slot->PendingRequest, request);
+            KeSetEvent(&slot->WorkReady, IO_NO_INCREMENT, FALSE);
             status = A740IoctlWait(&request->Finished, deadline);
             if (status == STATUS_SUCCESS) {
                 status = request->Status;
@@ -614,6 +746,9 @@ static VOID TgUnload(VOID)
     LogPrint("DriverUnload\n");
     HwBeginStop();
     DispStop();
+#ifdef ADRENO_TARGET_UKE
+    A740IoctlShutdown();
+#endif
     EngStop();
     HwHaltForCleanup();
     MsmCleanup();
@@ -680,11 +815,16 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         c->SupportSmoothRotation = TRUE;
         c->SupportPerEngineTDR = FALSE;
         c->SupportDirectFlip = TRUE;
+        c->SupportMultiPlaneOverlay = TRUE;
+        c->SupportMultiPlaneOverlayImmediateFlip = FALSE; /* DPU9 Video-Mode DSI CTL_FLUSH latches strictly on VBlank; FALSE prevents early front-buffer release */
+        c->MaxOverlayPlanes = DPU9_MPO_MAX_PLANES;
         c->GpuEngineTopology.NbAsymetricProcessingNodes = A740_NUM_NODES;
         c->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         c->FlipCaps.FlipOnVSyncMmIo = 1;
         c->FlipCaps.FlipImmediateMmIo = 1;
+        c->FlipCaps.FlipIndependent = 1;
         c->MaxQueuedFlipOnVSync = 1;
+        c->MaxQueuedMultiPlaneOverlayFlipVSync = 1;
         c->MemoryManagementCaps.DedicatedPagingEngine = 0; /* MUST be 0 on WDDM 2.0+ or dxgkrnl rejects user CreateContextVirtual on Copy/Paging node! */
         c->MemoryManagementCaps.SectionBackedPrimary = 1;
         c->MemoryManagementCaps.CrossAdapterResource = 0;
@@ -929,6 +1069,23 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
         }
         RtlZeroMemory(pc, sizeof(*pc));
         if (compIdx == 0u) {
+#ifdef ADRENO_TARGET_UKE
+            /* Adreno 732 (SM7675 / uke) 3D Engine (F0=950 MHz, F1=500 MHz, F2=255 MHz idle) */
+            pc->StateCount = 3u;
+            pc->States[0].TransitionLatency = 0ULL;
+            pc->States[0].ResidencyRequirement = 0ULL;
+            pc->States[0].NominalPower = 4500000u;     /* F0: 950 MHz active (4.5 W) */
+            pc->States[1].TransitionLatency = 1000ULL;  /* 100 us */
+            pc->States[1].ResidencyRequirement = 10000ULL; /* 1 ms idle */
+            pc->States[1].NominalPower = 800000u;      /* F1: 500 MHz light idle */
+            pc->States[2].TransitionLatency = 10000ULL; /* 1 ms */
+            pc->States[2].ResidencyRequirement = 100000ULL; /* 10 ms deep idle */
+            pc->States[2].NominalPower = 150000u;      /* F2: 255 MHz idle */
+            pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
+            pc->ComponentMapping.EngineDesc.NodeIndex = 0u;
+            pc->Flags.Value = 0u;
+            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO732_3D");
+#else
             /* Adreno 740 3D Engine with GMU IFPC millisecond power collapse (F0/F1/F2) */
             pc->StateCount = 3u;
             pc->States[0].TransitionLatency = 0ULL;
@@ -943,9 +1100,6 @@ static NTSTATUS QueryAdapterInfoInner(const A740_ADAPTER *A, const DXGKARG_QUERY
             pc->ComponentMapping.ComponentType = DXGK_POWER_COMPONENT_ENGINE;
             pc->ComponentMapping.EngineDesc.NodeIndex = 0u;
             pc->Flags.Value = 0u;
-#ifdef ADRENO_TARGET_UKE
-            RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO732_3D");
-#else
             RtlStringCbCopyA((LPSTR)pc->ComponentName, sizeof(pc->ComponentName), "ADRENO740_3D_IFPC");
 #endif
         } else {
@@ -1519,6 +1673,8 @@ static NTSTATUS APIENTRY TgGetStandardAllocationDriverData(const HANDLE hAdapter
         d.format = A->pCreateSharedPrimarySurfaceData->Format;
         d.vidpn = A->pCreateSharedPrimarySurfaceData->VidPnSourceId;
         d.flags = TOPAZGPU_ALLOC_F_PRIMARY;
+        d.reserved[2] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Numerator;
+        d.reserved[3] = A->pCreateSharedPrimarySurfaceData->RefreshRate.Denominator;
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         d.width = A->pCreateShadowSurfaceData->Width;
@@ -1661,6 +1817,27 @@ static NTSTATUS APIENTRY TgPresent(const HANDLE hContext, DXGKARG_PRESENT *A)
     ULONG i;
 
     if (A->Flags.Flip || A->Flags.RedirectedFlip) {
+        /* RedirectedFlip (client Flip-Model -> DWM composition):
+         * Turnip/DXVK uses VM_BIND (MSM_SUBMIT_NO_IMPLICIT), so DWM's Ring 0 compositor
+         * submit does not carry the client's BO in snapshot.bos[] and can preempt Ring 2
+         * mid-frame before the client finishes drawing (e.g. missing top/bottom UI bars).
+         * Wait on the source BO's in-flight producer GPU fence before releasing the buffer
+         * to dxgkrnl/DWM; never block DWM's own direct Flip path. */
+        if (A->Flags.RedirectedFlip && src != NULL && src->hDeviceSpecificAllocation != NULL &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL) {
+            A740_ALLOCATION *srcAl = (A740_ALLOCATION *)src->hDeviceSpecificAllocation;
+            if (srcAl->Bo != NULL) {
+                ULONG waitFence = MsmBoMaxInFlightFence(srcAl->Bo);
+                if (waitFence != 0u && !HwIsFenceDonePublic(waitFence)) {
+                    static ULONG s_RedirWaitLogs = 0u;
+                    (void)HwWaitFenceEx(waitFence, 100u, FALSE);
+                    if (++s_RedirWaitLogs <= 8u) {
+                        LogPrint("ddi: RedirectedFlip synced producer fence=%u bo=%u (%ux%u)\n",
+                                 waitFence, srcAl->Bo->Handle, srcAl->Desc.width, srcAl->Desc.height);
+                    }
+                }
+            }
+        }
         return STATUS_SUCCESS;
     }
     if (A->DmaSize < 8u || A->DmaBufferPrivateDataSize < sizeof(A740_CMD) || c == NULL || A->pDmaBuffer == NULL) {
@@ -2226,6 +2403,7 @@ static NTSTATUS APIENTRY TgCollectDbgInfo(const HANDLE hAdapter, const DXGKARG_C
     LogPrint("TDR: CollectDbgInfo reason=0x%x block=%s fsr=0x%x far=0x%llx asid=%u bo=%u/%lluKB dn=%lluKB\n",
              A ? A->Reason : 0u, fi.BlockName, fi.Fsr, fi.Far, (ULONG)fi.ActiveAsid,
              boCount, boBytes / 1024ULL, dnBytes / 1024ULL);
+    DispLogMpoState();
     if (A != NULL && A->pBuffer != NULL && A->BufferSize > 0u) {
         CHAR summary[512];
         SIZE_T len = 0;
@@ -2744,7 +2922,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 #ifdef ADRENO_TARGET_UKE
     g_IoctlDriver = DriverObject;
     for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
+        KeInitializeMutex(&g_IoctlSlots[i].InitLock, 0);
         KeInitializeEvent(&g_IoctlSlots[i].Available, SynchronizationEvent, TRUE);
+        KeInitializeEvent(&g_IoctlSlots[i].WorkReady, SynchronizationEvent, FALSE);
+        KeInitializeEvent(&g_IoctlSlots[i].Stop, NotificationEvent, FALSE);
+        g_IoctlSlots[i].ThreadObj = NULL;
+        g_IoctlSlots[i].PendingRequest = NULL;
+        g_IoctlSlots[i].Stopping = 0;
     }
     LogPrint("==== Adreno 732 (SM7675 / uke) WDDM 2.7 KMD (SharkyWoA Base) ====\n");
     if (RegistryPath != NULL && RegistryPath->Buffer != NULL) {

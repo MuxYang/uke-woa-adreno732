@@ -18,33 +18,19 @@ static inline int a740_dp_staging_latched(uint32_t flush, uint32_t mask,
            (flush & mask) == 0 && frame != before;
 }
 
-/*
- * Determine whether a DPU9 flip programmed via DPU_CTL_FLUSH has been latched
- * by hardware onto the active panel scanout (so the previous front buffer is
- * guaranteed no longer read by MDP9 DMA and can safely be released to DWM).
- *
- * Returns 1 if latched:
- *   - Hardware cleared the active CTL_FLUSH bits at VBlank, OR
- *   - INTF_1 hardware frame counter advanced past the frame when CTL_FLUSH was written, OR
- *   - Safety fallback: >= 2 VSync periods have elapsed (prevents DWM stall when blanked).
- */
+/* A live scanout can retire only after its flush bits clear. Frame advance
+ * alone is insufficient when the flush misses the fetch deadline. */
 static inline int a740_dpu_is_flip_latched(
     uint32_t ctl_flush_reg,
     uint32_t active_flush_mask,
     uint32_t cur_frame_cnt,
-    uint32_t flip_frame_cnt,
-    int32_t  pending_ticks
+    uint32_t flip_frame_cnt
 ) {
-    if (pending_ticks >= 2) {
-        return 1;
+    if (ctl_flush_reg == UINT32_MAX || cur_frame_cnt == UINT32_MAX) return 0;
+    if (active_flush_mask != 0u) {
+        return (ctl_flush_reg & active_flush_mask) == 0u;
     }
-    if (active_flush_mask != 0u && (ctl_flush_reg & active_flush_mask) == 0u) {
-        return 1;
-    }
-    if (cur_frame_cnt != flip_frame_cnt) {
-        return 1;
-    }
-    return 0;
+    return cur_frame_cnt != flip_frame_cnt;
 }
 
 /*
@@ -103,6 +89,84 @@ static inline int a740_mpo3_validate_single_plane(
         return 0;
     }
     return 1;
+}
+
+/* Target-aware abort predicate for DispWaitFlipFence():
+ * Target 0 (internal DSI) checks tgt0_blank; Target 1 (external DP) checks dp_active/dp_visible
+ * and MUST NEVER abort when Target 0 is blanked in Second-screen-only mode! */
+static inline int a740_disp_flip_wait_aborted(
+    int disp_started,
+    int is_dp_target,
+    int tgt0_blank,
+    int dp_active,
+    int dp_visible
+) {
+    if (!disp_started) {
+        return 1;
+    }
+    if (is_dp_target) {
+        return (!dp_active || !dp_visible) ? 1 : 0;
+    }
+    return tgt0_blank ? 1 : 0;
+}
+
+/*
+ * Determine whether a DxgkDdiPresent Blt/Fill destination allocation targets
+ * a given display target (Target 0 internal DSI or Target 1 external DP).
+ *
+ * Non-primary offscreen / shadow / staging / GDI / UMD surfaces default to
+ * Desc.vidpn == 0 without TOPAZGPU_ALLOC_F_PRIMARY. In Second-screen-only
+ * (g_Tgt1SrcId == 0) or Clone mode, matching on vidpn alone without requiring
+ * TOPAZGPU_ALLOC_F_PRIMARY would hijack g_DpFlipAlloc with a small offscreen
+ * window surface (e.g. a 1071x76 CEF marquee strip) and stretch it fullscreen.
+ */
+static inline int a740_disp_present_matches_target(
+    int is_current_flip_alloc,
+    int is_primary_alloc,
+    int32_t tgt_src_id,
+    uint32_t dst_vidpn
+) {
+    if (is_current_flip_alloc) {
+        return 1;
+    }
+    return (is_primary_alloc && tgt_src_id >= 0 && tgt_src_id == (int32_t)dst_vidpn) ? 1 : 0;
+}
+
+/*
+ * Determine whether DispWaitBoNotScanning() must block a GPU submit from
+ * overwriting a BO that a display target (Target 0 internal DSI or Target 1
+ * external DP) is currently scanning or has armed in CTL_FLUSH.
+ *
+ * Returns:
+ *   2 : active scanout BO with a DIFFERENT pending replacement BO armed in CTL_FLUSH
+ *       (wait for hardware VBlank latch; caller can use longer wake cap).
+ *   1 : must wait (BO is armed as pending, or active with queued flip / non-compositor client).
+ *  -1 : compositor (allow_no_flip_skip != 0) self-deadlock skip (no replacement flip in flight).
+ *   0 : BO is not scanning on this target.
+ */
+static inline int a740_disp_bo_scan_wait_needed(
+    int is_pending_bo,
+    int is_active_bo,
+    int has_other_pending_bo,
+    int flip_queued,
+    int allow_no_flip_skip
+) {
+    if (is_pending_bo) {
+        return 1;
+    }
+    if (is_active_bo) {
+        if (has_other_pending_bo) {
+            return 2;
+        }
+        if (flip_queued) {
+            return 1;
+        }
+        if (allow_no_flip_skip) {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 #endif /* A740_DISP_FLIP_SYNC_H */

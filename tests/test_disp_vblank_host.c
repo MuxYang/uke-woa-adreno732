@@ -9,7 +9,9 @@ static void test_legacy_and_owned_bits(void)
     assert(!A740VblankResourcePair(1, 1, 0));
     assert(!A740VblankResourcePair(2, 0, 0));
     assert(!A740VblankResourcePair(2, 1, 1));
-    assert(!A740VblankResourcePair(3, 1, 0));
+    assert(A740VblankResourcePair(3, 1, 0));
+    assert(!A740VblankResourcePair(3, 0, 0));
+    assert(!A740VblankResourcePair(3, 1, 1));
     assert(A740VblankResourcePair(2, 1, 0));
     A740VblankStart(&panel, A740VblankResourcePair(1, 1, 0), 0, A740_VBLANK_PROBE_MS);
     assert(panel.mode == A740_VBLANK_SOFTWARE && panel.deadline == 0);

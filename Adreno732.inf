@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer   = 12/08/2026,2.17.2.11
+DriverVer   = 12/11/2026,2.18.4.2
 CatalogFile=Adreno732.cat
 PnpLockdown=1
 
@@ -74,7 +74,7 @@ HKR,,UserModeDriverGUID,0x00000000,"{7B3E2F10-5230-4740-A740-5849414F4D49}"
 HKR,,HardwareInformation.ChipType,0x00000000,"Adreno 732"
 HKR,,HardwareInformation.AdapterString,0x00000000,"Adreno 732"
 HKR,,HardwareInformation.DacType,0x00000000,"Integrated RAMDAC"
-HKR,,HardwareInformation.BiosString,0x00000000,"A732.UKE.2026"
+HKR,,HardwareInformation.BiosString,0x00000000,"A732.1000.0001"
 HKR,,HardwareInformation.qwMemorySize,0x000B0001,0x00,0x00,0x00,0x40,0x00,0x00,0x00,0x00
 HKLM,"SOFTWARE\Khronos\Vulkan\Drivers","%11%\freedreno_icd.aarch64.json",0x00010001,0
 HKLM,"SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers","%16425%\freedreno_icd.x86.json",0x00010001,0

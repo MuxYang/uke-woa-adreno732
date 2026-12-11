@@ -32,11 +32,11 @@ static void test_dcvs_idle_and_wake(void)
 static void test_dcvs_downscale_and_hot_trip(void)
 {
     uint32_t streak = 0u;
-    assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 6u);
-    assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 6u);
-    uint32_t settled_opp = A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak);
-    assert(settled_opp == A740_DCVS_ACTIVE_FLOOR_OPP);
-    assert(A740DcvsShouldWakeBoost(0, settled_opp, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
+    for (uint32_t i = 1u; i < A740_DCVS_DOWNSCALE_HOLD_TICKS; ++i) {
+        assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 6u);
+    }
+    assert(A740DcvsApplyDownscaleHold(6u, 0u, 8u, 199u, &streak) == 5u);
+    assert(A740DcvsShouldWakeBoost(0, A740_DCVS_ACTIVE_FLOOR_OPP, 50ULL, A740_DEVFREQ_POLL_MS) == 0);
     assert(A740DcvsApplyDownscaleHold(7u, 8u, 3u, 50u, &streak) == 3u);
     assert(streak == 0u);
     assert(A740DcvsApplyDownscaleHold(0u, 0u, 1u, 199u, &streak) == 1u);
@@ -47,13 +47,14 @@ static void test_dcvs_downscale_and_hot_trip(void)
     A740GpuThermalReset(&thermal);
     assert(A740GpuThermalStep(&thermal, 85000, 1000, &cooling));
     assert(cooling == 1u);
-    assert(A740GpuThermalStep(&thermal, 87000, 1249, &cooling));
+    uint32_t nextStep = 1000u + A740_THERMAL_PASSIVE_POLL_MS;
+    assert(A740GpuThermalStep(&thermal, 87000, nextStep - 1u, &cooling));
     assert(cooling == 1u);
-    assert(A740GpuThermalStep(&thermal, 87000, 1250, &cooling));
+    assert(A740GpuThermalStep(&thermal, 87000, nextStep, &cooling));
     assert(cooling == 2u);
-    assert(A740GpuThermalStep(&thermal, 90000, 1251, &cooling));
+    assert(A740GpuThermalStep(&thermal, 90000, nextStep + 1u, &cooling));
     assert(cooling == 3u);
-    assert(A740GpuThermalStep(&thermal, 90000, 1351, &cooling));
+    assert(A740GpuThermalStep(&thermal, 90000, nextStep + 1u + A740_THERMAL_HOT_POLL_MS, &cooling));
     assert(cooling == 4u);
 }
 

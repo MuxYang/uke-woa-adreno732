@@ -513,6 +513,9 @@ typedef struct _A740_DP_STATE {
     uint32_t audio_bits;
     uint32_t audio_maud;
     uint32_t audio_naud;
+    uint8_t  last_train_stage;   /* 1=phy_on, 2=link_clk, 3=cr, 4=eq */
+    int8_t   last_train_sub_rc;
+    uint8_t  last_lstat[6];
 } A740_DP_STATE;
 
 /* Alt-Mode IPC 32-bit packed encode/decode helpers */

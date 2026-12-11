@@ -78,8 +78,8 @@ typedef struct _UKE_CMDDB_RAW_ENTRY {
     UCHAR  Aux[256];
 } UKE_CMDDB_RAW_ENTRY;
 
-static BOOLEAN UkeCmdDbLookupRaw(const volatile UCHAR *CmdDb, SIZE_T CmdDbSize,
-                                 PCSTR Name, UKE_CMDDB_RAW_ENTRY *Out)
+static __inline BOOLEAN UkeCmdDbLookupRaw(const volatile UCHAR *CmdDb, SIZE_T CmdDbSize,
+                                          PCSTR Name, UKE_CMDDB_RAW_ENTRY *Out)
 {
     if (CmdDb == NULL || Out == NULL || CmdDbSize < 144u) {
         return FALSE;

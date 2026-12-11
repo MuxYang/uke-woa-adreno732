@@ -116,15 +116,19 @@ typedef struct _A740_BO_VMA {
     BOOLEAN    Softpinned;
 } A740_BO_VMA;
 
+#define A740_BO_MAX_ACTIVE_ASIDS 4u
+
 typedef struct _A740_BO {
     LIST_ENTRY Link;
     LIST_ENTRY PurgeLink;
+    LIST_ENTRY SharedLink;
     ULONG      Handle;
     LONG       Refs;
     SIZE_T     Size;
     ULONG      Flags;
     ULONG      Madv;       /* MSM_MADV_WILLNEED / MSM_MADV_DONTNEED / __MSM_MADV_PURGED */
     BOOLEAN    OnPurgeLru;
+    BOOLEAN    OnSharedList;
     PMDL       Mdl;
     PVOID      KernelVa;
     ULONGLONG  Iova;       /* Primary/default IOVA (kept in sync with primary VMA) */
@@ -132,8 +136,11 @@ typedef struct _A740_BO {
     BOOLEAN    Softpinned;
     BOOLEAN    Contiguous;
     BOOLEAN    ScatteredWc; /* Scattered 4KB MmWriteCombined pages (zero <4GB contig pressure!) */
+    BOOLEAN    IsCompositorBo; /* Allocated by DWM / critical compositor process */
+    ULONG      PresentedDwmSubmitSeq; /* g_DwmSubmitSeq when client rotated this swapchain BO out */
     ULONG      MdssIova;    /* Cached 32-bit MDSS SMMU Stage-1 IOVA (0x40000000..0x7FFFFFFF), 0 if unmapped */
     USHORT     OwnerAsid;
+    volatile LONG ActiveAsids[A740_BO_MAX_ACTIVE_ASIDS]; /* Lock-free per-device ASIDs (incl. VM_BIND / SET_IOVA) for DIRQL fence sync */
     ULONG      LastFence;
     ULONG      LastRing;   /* Ring (0..3) that stamped LastFence, or 0xFFFFFFFFu if none */
     ULONG      SubmitPins; /* Count of in-flight Submit() calls between Phase 1 and Phase 3 */
@@ -200,6 +207,8 @@ typedef struct _A740_DEVICE {
     LIST_ENTRY    OwnedBos; /* Per-device BO_OWN list (O(K) MsmReleaseOwner, guarded by g_BoLock) */
     HANDLE        hRtDevice;
     ULONG         Pasid;
+    ULONG         LastWaitScanBoHandle; /* Previous swapchain BO rotated through WAIT_SCANOUT_IDLE */
+    ULONG         LastDwmComposeSeq;    /* Last g_DwmLastFlipSubmitSeq observed by this client */
     BOOLEAN       CtxRestoreDone;
 } A740_DEVICE;
 
@@ -293,17 +302,11 @@ VOID      HwDpc(VOID);
 ULONG     HwIrqCount(VOID);
 ULONGLONG HwReadGpuBusyCycles(VOID);
 VOID      HwAccountBusyCycles(VOID);
+ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs);
+VOID      HwRefundPidBusyUs(ULONG Pid, ULONG UnspentUs);
+VOID      HwDebitPidBusyUs(ULONG Pid, ULONG OvershootUs);
 #define A740_PID_BUSY_SLOTS 32u
-typedef struct _A740_BUSY_BUDGET {
-    ULONG Epoch;
-    ULONG Count;
-    struct {
-        ULONG Pid;
-        ULONG Us;
-    } Debit[A740_PID_BUSY_SLOTS];
-} A740_BUSY_BUDGET;
-ULONG     HwTakePidBusyUs(ULONG Pid, BOOLEAN SweepOrphans, ULONG MaxUs, A740_BUSY_BUDGET *Budget);
-VOID      HwRefundPidBusyUs(const A740_BUSY_BUDGET *Budget, ULONG UnspentUs);
+ULONG     HwLastSubmittedFenceForPid(ULONG Pid);
 ULONG     HwReadTsens(VOID);
 
 /* Per-device / per-process TTBR0 SMMU address spaces (fine-grained per-AS lock, targeted TLBIASID) */
@@ -319,6 +322,7 @@ ULONGLONG HwAsTtbr0Pa(const A740_AS *As);
 USHORT    HwAsId(const A740_AS *As);
 PVOID     HwAsProcessTag(const A740_AS *As);
 ULONG     HwAsLastFence(const A740_AS *As);
+ULONG     HwAsLastRingFence(const A740_AS *As, ULONG Ring);
 ULONG     HwAsidLastFence(USHORT Asid);
 ULONGLONG HwAsVaAlloc(A740_AS *As, SIZE_T Size);
 BOOLEAN   HwAsVaReserve(A740_AS *As, ULONGLONG Va, SIZE_T Size);
@@ -362,6 +366,7 @@ VOID     MsmCleanup(VOID);
 NTSTATUS MsmEscape(struct topazgpu_escape *Esc, PVOID Owner);
 VOID     MsmReleaseOwner(PVOID Owner);
 VOID     MsmResetLastOwner(VOID);
+VOID     MsmNotifyCompositorFlip(VOID);
 A740_BO *MsmBoCreate(SIZE_T Size);
 A740_BO *MsmBoCreateContiguous(SIZE_T Size);
 VOID     MsmRemapAllBos(VOID);
@@ -371,7 +376,6 @@ PVOID    MsmBoMapKernelVa(A740_BO *Bo);
 ULONG    MsmBoMaxInFlightFence(A740_BO *Bo);
 ULONG    MsmBoLastFenceFast(A740_BO *Bo);
 SIZE_T   MsmShrinkPurge(SIZE_T TargetBytes);
-VOID     MsmShrinkerFenceProgress(VOID);
 VOID     MsmGetMemoryStats(PULONG OutBoCount, PULONGLONG OutBoBytes, PULONGLONG OutDontNeedBytes);
 ULONG    MsmReadIovaDwords(ULONGLONG Ttbr0Pa, ULONGLONG Iova, PULONG OutDwords, ULONG MaxDwords);
 
@@ -398,6 +402,8 @@ BOOLEAN  DispVblankIsr(VOID);
 VOID     DispStop(VOID);
 VOID     DispGetPostInfo(DXGK_DISPLAY_INFORMATION *Info);
 VOID     DispAllocDestroyed(A740_ALLOCATION *Al);
+VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlipSkip);
+BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispScanoutLock(VOID);
 VOID     DispScanoutUnlock(VOID);
 VOID     DispVsyncEnable(BOOLEAN Enable);
@@ -408,6 +414,7 @@ VOID     DispSystemDisplayEnable(VOID);
 VOID     DispSystemWrite(PVOID Src, UINT W, UINT H, UINT Stride, UINT X, UINT Y);
 NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A);
 NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A);
+UINT     DispGetTargetHz(VOID);
 UINT     DispGetSourceRefreshHz(UINT SrcId);
 #ifdef ADRENO_TARGET_UKE
 /* Both endpoints use METHOD_BUFFERED. Each endpoint serializes requests. */
@@ -434,7 +441,9 @@ NTSTATUS DispGetMultiPlaneOverlayCaps(DXGKARG_GETMULTIPLANEOVERLAYCAPS *A);
 NTSTATUS DispGetPostCompositionCaps(DXGKARG_GETPOSTCOMPOSITIONCAPS *A);
 NTSTATUS DispCheckMultiPlaneOverlaySupport3(DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *A);
 NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *A);
+VOID     DispLogMpoState(VOID);
 BOOLEAN  DispNeedsContiguousScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical);
+BOOLEAN  DispNeedsWcScanout(SIZE_T AlignedSize, BOOLEAN ScanoutHint, BOOLEAN SeenHint, BOOLEAN IsCritical);
 BOOLEAN  DispMdssSmmuStage1Active(VOID);
 VOID     DispMdssUnmapIova(ULONG Iova);
 BOOLEAN  DispI2cHub2ReadReg(UCHAR Addr, UCHAR Reg, UCHAR *OutVal);

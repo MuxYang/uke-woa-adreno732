@@ -87,7 +87,7 @@ $asm = Join-Path $OutDir 'smc_arm64.asm'
 if ($LASTEXITCODE) { throw "SMC preprocessing failed rc=$LASTEXITCODE" }
 
 $objs = @()
-$files = @('a740_sched.c', 'ddi.c', 'disp.c', 'dp.c', 'eng.c', 'hw.c', 'log.c', 'msm.c')
+$files = @('a740_sched.c', 'ddi.c', 'disp.c', 'disp_mpo.c', 'dp.c', 'eng.c', 'hw.c', 'log.c', 'msm.c')
 foreach ($f in $files) {
     $o = Join-Path $OutDir ($f -replace '\.c$', '.obj')
     Write-Host "compile $f"

@@ -132,6 +132,46 @@ static VOID LogWriterThread(PVOID Ctx)
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
+#ifdef ADRENO_TARGET_UKE
+static const WCHAR kLogName[] = L"\\??\\C:\\Users\\Public\\adreno732.log";
+static const WCHAR kPrevName[] = L"\\??\\C:\\Users\\Public\\adreno732_prev.log";
+#else
+static const WCHAR kLogName[] = L"\\??\\C:\\Users\\Public\\adreno740.log";
+static const WCHAR kPrevName[] = L"\\??\\C:\\Users\\Public\\adreno740.prev.log";
+#endif
+
+static VOID LogRotatePrevious(VOID)
+{
+    UNICODE_STRING curName;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hOld = NULL;
+    DECLSPEC_ALIGN(8) UCHAR buf[FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + sizeof(kPrevName)];
+    PFILE_RENAME_INFORMATION ri = (PFILE_RENAME_INFORMATION)buf;
+
+    RtlInitUnicodeString(&curName, kLogName);
+    InitializeObjectAttributes(&oa, &curName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&hOld,
+                                 DELETE | SYNCHRONIZE,
+                                 &oa, &iosb, NULL,
+                                 FILE_ATTRIBUTE_NORMAL,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 FILE_OPEN,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                                 NULL, 0))) {
+        return;
+    }
+    RtlZeroMemory(buf, sizeof(buf));
+    ri->ReplaceIfExists = TRUE;
+    ri->RootDirectory = NULL;
+    ri->FileNameLength = (ULONG)(sizeof(kPrevName) - sizeof(WCHAR));
+    RtlCopyMemory(ri->FileName, kPrevName, ri->FileNameLength);
+    (void)ZwSetInformationFile(hOld, &iosb, ri,
+                               (ULONG)(FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + ri->FileNameLength),
+                               FileRenameInformation);
+    ZwClose(hOld);
+}
+
 VOID LogOpen(VOID)
 {
     UNICODE_STRING name;
@@ -152,31 +192,9 @@ VOID LogOpen(VOID)
     g_LogFlushCompleted = 0;
 
     g_RingBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, A740_LOG_RING_BYTES, A740_POOL_TAG);
-#ifdef ADRENO_TARGET_UKE
-    static const WCHAR current[] = L"\\??\\C:\\Users\\Public\\adreno732.log";
-    static const WCHAR previous[] = L"\\??\\C:\\Users\\Public\\adreno732_prev.log";
-#else
-    static const WCHAR current[] = L"\\??\\C:\\Users\\Public\\adreno740.log";
-    static const WCHAR previous[] = L"\\??\\C:\\Users\\Public\\adreno740.prev.log";
-#endif
-    DECLSPEC_ALIGN(8) UCHAR renameBuffer[FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + sizeof(previous)];
-    HANDLE oldFile = NULL;
-    RtlInitUnicodeString(&name, current);
+    LogRotatePrevious();
+    RtlInitUnicodeString(&name, kLogName);
     InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    NTSTATUS rotation = ZwCreateFile(&oldFile, DELETE | SYNCHRONIZE, &oa, &iosb, NULL,
-                                    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-    if (NT_SUCCESS(rotation)) {
-        PFILE_RENAME_INFORMATION rename = (PFILE_RENAME_INFORMATION)renameBuffer;
-        RtlZeroMemory(renameBuffer, sizeof(renameBuffer));
-        rename->ReplaceIfExists = TRUE;
-        rename->FileNameLength = (ULONG)(sizeof(previous) - sizeof(WCHAR));
-        RtlCopyMemory(rename->FileName, previous, rename->FileNameLength);
-        (void)ZwSetInformationFile(oldFile, &iosb, rename,
-                                   FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + rename->FileNameLength,
-                                   FileRenameInformation);
-        ZwClose(oldFile);
-    }
     /* If rotation fails, preserve the existing file and append if possible. */
     /* Background LogWriterThread performs all ZwWriteFile calls off the GPU hot path,
      * so FILE_WRITE_THROUGH adds zero submit/DPC latency while ensuring logs survive hard resets. */

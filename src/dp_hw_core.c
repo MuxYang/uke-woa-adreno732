@@ -1799,6 +1799,7 @@ static int dp_ctrl_train_cr(const A740_DP_HW_IO *io, A740_DP_STATE *st)
         if (a740_dp_dpcd_read(io, DPCD_LANE0_1_STATUS, status, 6U) != 0) {
             return -4;
         }
+        for (uint32_t k = 0U; k < 6U; k++) st->last_lstat[k] = status[k];
         if (a740_dp_check_cr_done(status, st->active_lanes)) {
             return 0;
         }
@@ -1856,6 +1857,7 @@ static int dp_ctrl_train_eq(const A740_DP_HW_IO *io, A740_DP_STATE *st)
         if (a740_dp_dpcd_read(io, DPCD_LANE0_1_STATUS, status, 6U) != 0) {
             return -3;
         }
+        for (uint32_t k = 0U; k < 6U; k++) st->last_lstat[k] = status[k];
         if (!a740_dp_check_cr_done(status, st->active_lanes)) {
             return -4; /* Lost CR during EQ */
         }
@@ -1935,21 +1937,32 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
     rate = st->caps.max_link_rate;
     lanes = max_lanes;
 
+    st->last_train_stage = 0U;
+    st->last_train_sub_rc = 0;
+    for (uint32_t k = 0U; k < 6U; k++) st->last_lstat[k] = 0U;
+
     /* 3. Training + fallback loop (HBR3 -> HBR2 -> HBR -> RBR, then 4 -> 2 -> 1 lanes) */
     for (uint32_t iter = 0U; iter < 8U; iter++) {
         uint32_t cfg = 0U;
         uint8_t lane_set;
         uint8_t enc[2];
+        int sub_rc;
 
         st->active_link_rate = rate;
         st->active_lanes = lanes;
         st->v_level = 0U;
         st->p_level = 0U;
 
-        if (a740_qmp_v6_dp_power_on(io, st->orientation, lanes, rate, 0U, 0U) != 0) {
+        sub_rc = a740_qmp_v6_dp_power_on(io, st->orientation, lanes, rate, 0U, 0U);
+        if (sub_rc != 0) {
+            st->last_train_stage = 1U;
+            st->last_train_sub_rc = (int8_t)sub_rc;
             goto fallback;
         }
-        if (a740_dispcc_enable_link_clks(io) != 0) {
+        sub_rc = a740_dispcc_enable_link_clks(io);
+        if (sub_rc != 0) {
+            st->last_train_stage = 2U;
+            st->last_train_sub_rc = (int8_t)sub_rc;
             goto fallback;
         }
 
@@ -1988,13 +2001,23 @@ int a740_dp_ctrl_train_link(const A740_DP_HW_IO *io, A740_DP_STATE *st, uint8_t 
         enc[1] = 0x01U; /* DP_SET_ANSI_8B10B */
         (void)a740_dp_dpcd_write(io, DPCD_DOWNSPREAD_CTRL, enc, 2U);
 
-        if (dp_ctrl_train_cr(io, st) == 0 && dp_ctrl_train_eq(io, st) == 0) {
-            /* Training succeeded! Transition to normal idle/video state */
-            (void)a740_dp_dpcd_write(io, DPCD_TRAINING_PATTERN_SET, &clear_pat, 1U);
-            dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
-            st->link_trained = 1U;
-            return 0;
+        sub_rc = dp_ctrl_train_cr(io, st);
+        if (sub_rc != 0) {
+            st->last_train_stage = 3U;
+            st->last_train_sub_rc = (int8_t)sub_rc;
+            goto fallback;
         }
+        sub_rc = dp_ctrl_train_eq(io, st);
+        if (sub_rc != 0) {
+            st->last_train_stage = 4U;
+            st->last_train_sub_rc = (int8_t)sub_rc;
+            goto fallback;
+        }
+        /* Training succeeded! Transition to normal idle/video state */
+        (void)a740_dp_dpcd_write(io, DPCD_TRAINING_PATTERN_SET, &clear_pat, 1U);
+        dp_link_wr(io, DP_LINK_STATE_CTRL, 0U);
+        st->link_trained = 1U;
+        return 0;
 
 fallback:
         (void)a740_dp_dpcd_write(io, DPCD_TRAINING_PATTERN_SET, &clear_pat, 1U);
