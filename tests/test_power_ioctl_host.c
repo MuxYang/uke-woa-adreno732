@@ -93,6 +93,12 @@ static void test_timeout_completion_race(void)
 int main(void)
 {
     test_power_actions();
+    assert(A740IoctlCanQueue(5, 5, 0, 0, 0));  /* initial lazy start */
+    assert(A740IoctlCanQueue(5, 5, 0, 1, 1));  /* reuse */
+    assert(!A740IoctlCanQueue(5, 5, 1, 1, 1)); /* stop won the lock */
+    assert(!A740IoctlCanQueue(5, 6, 0, 0, 0)); /* stale caller after restart */
+    assert(!A740IoctlCanQueue(6, 6, 0, 0, 1)); /* old worker completing late */
+    assert(A740IoctlCanQueue(6, 6, 0, 0, 0));  /* last access complete */
     test_release_orders();
     test_timeout_completion_race();
     puts("PASS: system power-action classification, ignored cancel, ownership and late completion race");

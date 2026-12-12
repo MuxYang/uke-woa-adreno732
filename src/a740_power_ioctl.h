@@ -26,3 +26,11 @@ static inline int A740IoctlLastOwner(unsigned previous, unsigned owner)
 {
     return previous == owner;
 }
+
+/* StopDevice invalidates callers that were waiting for the endpoint.
+ * A timed-out worker owns its events until its final access to the slot. */
+static inline int A740IoctlCanQueue(unsigned acquired, unsigned current, int stopping,
+                                    int hasThread, int workerActive)
+{
+    return acquired == current && !stopping && (hasThread || !workerActive);
+}

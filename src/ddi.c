@@ -458,6 +458,8 @@ typedef struct {
     PETHREAD ThreadObj;
     A740_IOCTL_REQUEST * volatile PendingRequest;
     volatile LONG Stopping;
+    volatile LONG Generation;
+    volatile LONG WorkerActive;
     volatile LONG64 LastTimeout;
 } A740_IOCTL_SLOT;
 
@@ -497,7 +499,7 @@ static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request, HANDLE Completed, PKEV
     HANDLE file = NULL;
     NTSTATUS status;
 
-    if (KeReadStateEvent(&Request->Abandoned)) {
+    if (KeReadStateEvent(&Request->Abandoned) || KeReadStateEvent(&Request->Slot->Stop)) {
         return STATUS_CANCELLED;
     }
     if (Completed == NULL || LowerDone == NULL) {
@@ -510,7 +512,7 @@ static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request, HANDLE Completed, PKEV
         return status;
     }
 
-    if (KeReadStateEvent(&Request->Abandoned)) {
+    if (KeReadStateEvent(&Request->Abandoned) || KeReadStateEvent(&Request->Slot->Stop)) {
         status = STATUS_CANCELLED;
     } else {
         KeResetEvent(LowerDone);
@@ -518,9 +520,9 @@ static NTSTATUS A740IoctlRun(A740_IOCTL_REQUEST *Request, HANDLE Completed, PKEV
                                        Request->Code, Request->InputBytes ? Request->Data : NULL, Request->InputBytes,
                                        Request->OutputBytes ? Request->Data : NULL, Request->OutputBytes);
         if (status == STATUS_PENDING) {
-            PVOID waits[] = { LowerDone, &Request->Abandoned };
+            PVOID waits[] = { LowerDone, &Request->Abandoned, &Request->Slot->Stop };
             if (KeWaitForMultipleObjects(RTL_NUMBER_OF(waits), waits, WaitAny, Executive, KernelMode,
-                                         FALSE, NULL, NULL) == STATUS_WAIT_1) {
+                                         FALSE, NULL, NULL) != STATUS_WAIT_0) {
                 (void)ZwCancelIoFileEx(file, &Request->IoStatus, &Request->CancelStatus);
                 (void)KeWaitForSingleObject(LowerDone, Executive, KernelMode, FALSE, NULL);
             }
@@ -572,19 +574,29 @@ static VOID A740IoctlWorkerLoop(PVOID Context)
     if (completed != NULL) {
         ZwClose(completed);
     }
+    /* No further slot access after this point, even on late completion. */
+    InterlockedExchange(&slot->WorkerActive, 0);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-static NTSTATUS A740IoctlEnsureWorker(A740_IOCTL_SLOT *Slot)
+static NTSTATUS A740IoctlWait(PVOID Object, ULONGLONG Deadline);
+
+static NTSTATUS A740IoctlQueue(A740_IOCTL_SLOT *Slot, A740_IOCTL_REQUEST *Request,
+                                LONG Generation, ULONGLONG Deadline)
 {
-    NTSTATUS status = STATUS_SUCCESS;
-    KeWaitForSingleObject(&Slot->InitLock, Executive, KernelMode, FALSE, NULL);
-    if (InterlockedCompareExchange(&Slot->Stopping, 0, 0) != 0) {
+    NTSTATUS status = A740IoctlWait(&Slot->InitLock, Deadline);
+    if (status != STATUS_SUCCESS) {
+        return status;
+    }
+    if (!A740IoctlCanQueue((unsigned)Generation, (unsigned)Slot->Generation, Slot->Stopping,
+                           Slot->ThreadObj != NULL, InterlockedCompareExchange(&Slot->WorkerActive, 0, 0))) {
         status = STATUS_DEVICE_NOT_READY;
     } else if (Slot->ThreadObj == NULL) {
         OBJECT_ATTRIBUTES oa;
         HANDLE thread = NULL;
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        KeClearEvent(&Slot->Stop);
+        InterlockedExchange(&Slot->WorkerActive, 1);
         status = IoCreateSystemThread(g_IoctlDriver, &thread, THREAD_ALL_ACCESS, &oa, NULL, NULL,
                                       A740IoctlWorkerLoop, Slot);
         if (NT_SUCCESS(status)) {
@@ -598,7 +610,15 @@ static NTSTATUS A740IoctlEnsureWorker(A740_IOCTL_SLOT *Slot)
                 KeSetEvent(&Slot->Stop, IO_NO_INCREMENT, FALSE);
                 status = refSt;
             }
+        } else {
+            InterlockedExchange(&Slot->WorkerActive, 0);
         }
+    }
+    /* Publish under InitLock so StopDevice cannot retire the worker between
+     * thread creation and the work signal. */
+    if (status == STATUS_SUCCESS) {
+        InterlockedExchangePointer((PVOID volatile *)&Slot->PendingRequest, Request);
+        KeSetEvent(&Slot->WorkReady, IO_NO_INCREMENT, FALSE);
     }
     KeReleaseMutex(&Slot->InitLock, FALSE);
     return status;
@@ -610,28 +630,7 @@ static VOID A740IoctlReset(VOID)
         A740_IOCTL_SLOT *slot = &g_IoctlSlots[i];
         KeWaitForSingleObject(&slot->InitLock, Executive, KernelMode, FALSE, NULL);
         InterlockedExchange(&slot->Stopping, 0);
-        KeClearEvent(&slot->Stop);
         KeReleaseMutex(&slot->InitLock, FALSE);
-    }
-}
-
-static VOID A740IoctlShutdown(VOID)
-{
-    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
-        A740_IOCTL_SLOT *slot = &g_IoctlSlots[i];
-        PETHREAD threadObj = NULL;
-        KeWaitForSingleObject(&slot->InitLock, Executive, KernelMode, FALSE, NULL);
-        InterlockedExchange(&slot->Stopping, 1);
-        KeSetEvent(&slot->Stop, IO_NO_INCREMENT, FALSE);
-        threadObj = slot->ThreadObj;
-        slot->ThreadObj = NULL;
-        KeReleaseMutex(&slot->InitLock, FALSE);
-        if (threadObj != NULL) {
-            LARGE_INTEGER waitLimit;
-            waitLimit.QuadPart = -20000000LL; /* 2 s bounded wait to avoid StopDevice deadlock */
-            (void)KeWaitForSingleObject(threadObj, Executive, KernelMode, FALSE, &waitLimit);
-            ObDereferenceObject(threadObj);
-        }
     }
 }
 
@@ -641,19 +640,44 @@ static ULONGLONG A740IoctlNow(VOID)
     return KeQueryInterruptTimePrecise(&qpc);
 }
 
-static NTSTATUS A740IoctlWait(PKEVENT Event, ULONGLONG Deadline)
+static NTSTATUS A740IoctlWait(PVOID Object, ULONGLONG Deadline)
 {
     ULONGLONG now = A740IoctlNow();
     LARGE_INTEGER delay;
     delay.QuadPart = Deadline > now ? -(LONGLONG)(Deadline - now) : 0;
-    return KeWaitForSingleObject(Event, Executive, KernelMode, FALSE, &delay);
+    return KeWaitForSingleObject(Object, Executive, KernelMode, FALSE, &delay);
+}
+
+static VOID A740IoctlShutdown(VOID)
+{
+    PETHREAD workers[RTL_NUMBER_OF(g_IoctlSlots)] = { NULL };
+    ULONGLONG deadline = A740IoctlNow() + 20000000ULL;
+    /* Signal every endpoint before joining any worker. Slow endpoints share
+     * a single two-second join budget; late workers retain their own slot. */
+    for (ULONG i = 0; i < RTL_NUMBER_OF(g_IoctlSlots); ++i) {
+        A740_IOCTL_SLOT *slot = &g_IoctlSlots[i];
+        KeWaitForSingleObject(&slot->InitLock, Executive, KernelMode, FALSE, NULL);
+        InterlockedExchange(&slot->Stopping, 1);
+        InterlockedIncrement(&slot->Generation);
+        KeSetEvent(&slot->Stop, IO_NO_INCREMENT, FALSE);
+        workers[i] = slot->ThreadObj;
+        slot->ThreadObj = NULL;
+        KeReleaseMutex(&slot->InitLock, FALSE);
+    }
+    for (ULONG i = 0; i < RTL_NUMBER_OF(workers); ++i) {
+        if (workers[i] != NULL) {
+            (void)A740IoctlWait(workers[i], deadline);
+            ObDereferenceObject(workers[i]);
+        }
+    }
 }
 
 NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceName,
                           ACCESS_MASK Access, ULONG Code, const VOID *Input, ULONG InputBytes,
                           PVOID Output, ULONG OutputBytes, PULONG BytesReturned)
 {
-    A740_IOCTL_SLOT *slot = &g_IoctlSlots[Endpoint];
+    A740_IOCTL_SLOT *slot;
+    LONG generation;
     ULONG timeoutMs = Endpoint == A740_IOCTL_BACKLIGHT ? 500u : 1000u;
     ULONGLONG deadline;
     NTSTATUS status;
@@ -664,6 +688,11 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || METHOD_FROM_CTL_CODE(Code) != METHOD_BUFFERED) {
         return STATUS_INVALID_DEVICE_STATE;
     }
+    if ((ULONG)Endpoint >= RTL_NUMBER_OF(g_IoctlSlots)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    slot = &g_IoctlSlots[Endpoint];
+    generation = InterlockedCompareExchange(&slot->Generation, 0, 0);
     if (InterlockedCompareExchange(&slot->Stopping, 0, 0) != 0) {
         return STATUS_DEVICE_NOT_READY;
     }
@@ -694,10 +723,8 @@ NTSTATUS A740BoundedIoctl(A740_IOCTL_ENDPOINT Endpoint, PCUNICODE_STRING DeviceN
         KeInitializeEvent(&request->Finished, NotificationEvent, FALSE);
         KeInitializeEvent(&request->Abandoned, NotificationEvent, FALSE);
 
-        status = A740IoctlEnsureWorker(slot);
-        if (NT_SUCCESS(status)) {
-            InterlockedExchangePointer((PVOID volatile *)&slot->PendingRequest, request);
-            KeSetEvent(&slot->WorkReady, IO_NO_INCREMENT, FALSE);
+        status = A740IoctlQueue(slot, request, generation, deadline);
+        if (status == STATUS_SUCCESS) {
             status = A740IoctlWait(&request->Finished, deadline);
             if (status == STATUS_SUCCESS) {
                 status = request->Status;
