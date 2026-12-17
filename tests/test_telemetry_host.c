@@ -11,6 +11,12 @@ int main(void)
     assert(A740BusyAccumulateDebt(58000, 5000) == 60000);
     assert(A740BusyAccumulateDebt(11000, 12000) == 23000);
     assert(A740BusyAccumulateDebt(UINT32_MAX, UINT32_MAX) == 60000);
+    assert(A740BusyAccumulateDebt(-750, 250) == -500);
+    assert(A740BusyAccumulateDebt(-750, 750) == 0);
+    assert(A740BusyAccumulateDebt(-750, 1000) == 250);
+    assert(A740BusyAccumulateDebt(300, -900) == -600);
+    assert(A740BusyAccumulateDebt(-20000, -20000) == -30000);
+    assert(A740BusyAccumulateDebt(INT32_MIN, INT32_MIN) == -30000);
     uint64_t a = A740BusyShare(1000, 0, 1, 7, 0);
     uint64_t b = A740BusyShare(1000, a, 2, 7, 0);
     uint64_t c = A740BusyShare(1000, a + b, 4, 7, 1);

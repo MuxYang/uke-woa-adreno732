@@ -33,6 +33,19 @@ extern "C" {
 #define DPU9_MPO_MAX_PLANES          4U
 #define DPU9_MPO_MAX_HW_PIPES        8U  /* 4 pairs x 2 pipes */
 
+/* Match linear RGBA scanout allocations, including row pitch, tile-height
+ * and allocation alignment. A scanout hint is required separately: an
+ * offscreen render target of the same size must not consume low memory. */
+static inline int a740_mpo_primary_size(uint64_t bytes, uint32_t w, uint32_t h)
+{
+    if (!w || !h || w > 8192u || h > 8192u || (bytes & 4095u)) return 0;
+    const uint64_t minimum = (uint64_t)w * h * 4u;
+    const uint64_t pitch = ((uint64_t)w * 4u + 255u) & ~255ULL;
+    const uint64_t max_rows = (h + 31u) & ~31u;
+    const uint64_t maximum = (pitch * max_rows + 65535u) & ~65535ULL;
+    return bytes >= minimum && bytes <= maximum;
+}
+
 /* SSPP pipe indices in Target 0 pool (never includes VIG2/VIG3 owned by DP Target 1) */
 typedef enum _A740_DPU9_PIPE_ID {
     A740_PIPE_VIG0 = 0,
@@ -139,19 +152,31 @@ typedef enum _A740_DPU9_PIPE_ID {
 
 /* VIG-only QSEED4 (scaler_blk.base = 0x0A00) and CSC10 (csc_blk.base = 0x1A00) */
 #define DPU9_MPO_VIG_QSEED_BASE      0x0A00U
+#define DPU9_MPO_QSEED_HW_VERSION    0x000U
 #define DPU9_MPO_QSEED_OP_MODE       0x004U
 #define DPU9_MPO_QSEED_PHASE_STEP_YH 0x010U
 #define DPU9_MPO_QSEED_PHASE_STEP_YV 0x014U
 #define DPU9_MPO_QSEED_PHASE_STEP_UH 0x018U
 #define DPU9_MPO_QSEED_PHASE_STEP_UV 0x01CU
 #define DPU9_MPO_QSEED_PRELOAD       0x020U
+#define DPU9_MPO_QSEED_DE_SHARPEN     0x024U
+#define DPU9_MPO_QSEED_DE_SHARPEN_CTL 0x028U
+#define DPU9_MPO_QSEED_DE_SHAPE_CTL   0x02CU
+#define DPU9_MPO_QSEED_DE_THRESHOLD   0x030U
+#define DPU9_MPO_QSEED_DE_ADJUST_A    0x034U
+#define DPU9_MPO_QSEED_DE_ADJUST_B    0x038U
+#define DPU9_MPO_QSEED_DE_ADJUST_C    0x03CU
 #define DPU9_MPO_QSEED_SRC_Y_RGB     0x040U
 #define DPU9_MPO_QSEED_SRC_UV        0x044U
 #define DPU9_MPO_QSEED_DST_SIZE      0x048U
+#define DPU9_MPO_QSEED_COEF_LUT_CTRL 0x04CU
+#define DPU9_MPO_QSEED_DIR_WEIGHT    0x060U
 #define DPU9_MPO_QSEED_PHASE_INIT_YH 0x090U
 #define DPU9_MPO_QSEED_PHASE_INIT_YV 0x094U
 #define DPU9_MPO_QSEED_PHASE_INIT_UH 0x098U
 #define DPU9_MPO_QSEED_PHASE_INIT_UV 0x09CU
+#define DPU9_MPO_QSEED_Y_SEP_LUT     0x100U
+#define DPU9_MPO_QSEED_UV_SEP_LUT    0x300U
 
 #define DPU9_MPO_VIG_CSC10_OP_MODE   0x1A00U
 #define DPU9_MPO_VIG_CSC10_COEFF_OFF 0x1A04U /* csc_blk.base (0x1A00) + CSC_10BIT_OFFSET (4) */
@@ -214,7 +239,15 @@ typedef struct _A740_MPO_PLANE_IN {
     uint32_t uv_pitch;       /* For NV12: UV row pitch in bytes (0 -> pitch_bytes) */
     uint64_t bo_size;        /* Total BO size for bounds check (0 = skip size check in CheckMPO3) */
     uint32_t iova_base;      /* 32-bit MDSS IOVA (0 allowed in CheckMPO3 validation-only mode) */
+    uint32_t restrict_wide_scaling; /* Single-pipe scaling only on unverified panels. */
 } A740_MPO_PLANE_IN;
+
+void a740_mpo_fit_primary(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H);
+void a740_mpo_fit_primary_ex(A740_MPO_PLANE_IN *p, uint32_t W, uint32_t H, uint32_t stretch_fill);
+int a740_mpo_map_to_panel(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                          uint32_t pw, uint32_t ph);
+int a740_mpo_map_to_panel_ex(A740_MPO_PLANE_IN *p, uint32_t sw, uint32_t sh,
+                             uint32_t pw, uint32_t ph, uint32_t stretch_fill);
 
 /* Planned hardware register configuration for a single active SSPP */
 typedef struct _A740_MPO_HW_PIPE {
@@ -239,18 +272,28 @@ typedef struct _A740_MPO_HW_PIPE {
     uint32_t src_format;
     uint32_t src_unpack;
 
+    uint32_t pe_c0_lr, pe_c0_tb, pe_c0_req;
+    uint32_t pe_c1c2_lr, pe_c1c2_tb, pe_c1c2_req;
+    uint32_t pe_c3_lr, pe_c3_tb, pe_c3_req;
+
     /* QSEED4 fields (used only when is_vig != 0) */
     uint32_t qseed_op_mode;
+    uint32_t phase_init_yh, phase_init_yv, phase_init_uh, phase_init_uv;
     uint32_t phase_step_yh;
     uint32_t phase_step_yv;
     uint32_t phase_step_uh;
     uint32_t phase_step_uv;
     uint32_t src_uv_wh;
+    uint32_t qseed_preload, qseed_src_y_wh, qseed_dir_weight;
+    uint32_t qseed_de_sharpen, qseed_de_sharpen_ctl, qseed_de_shape_ctl, qseed_de_threshold;
+    uint32_t qseed_de_adjust_a, qseed_de_adjust_b, qseed_de_adjust_c;
+    uint8_t  qseed_lut_idx, qseed_lut_required, qseed_de_enabled;
 } A740_MPO_HW_PIPE;
 
 /* Complete atomic DPU 9.0 frame plan for Target 0 (LM0 + LM1 -> CTL0) */
 typedef struct _A740_MPO_FRAME_PLAN {
     uint32_t valid;
+    uint32_t needs_reprogram; /* Retain previous routing/flush bits across power loss. */
     uint32_t panel_w;
     uint32_t panel_h;
     uint32_t stage_count;    /* Number of active LM blend stages (0..4) */
@@ -273,16 +316,27 @@ typedef struct _A740_MPO_FRAME_PLAN {
     uint32_t layer_visible_mask; /* Bit (1<<layer_index) for each visible plane */
 } A740_MPO_FRAME_PLAN;
 
+/* Residency belongs to the physical VIGs, independent of the current frame. */
+#define A740_MPO_LUT_COLD 0xFFU
+typedef struct _A740_MPO_LUT_CACHE {
+    uint8_t index[2];
+} A740_MPO_LUT_CACHE;
+
+/* Set both VIGs cold. Pass the active plan on reset to force the next
+ * commit through full programming, or NULL when initializing the cache. */
+void a740_mpo_invalidate_hw(A740_MPO_LUT_CACHE *cache, A740_MPO_FRAME_PLAN *active);
+
 /* MMIO callback interface for freestanding hardware commit (KMD MMIO or mock test) */
 typedef struct _A740_MPO_HW_IO {
     void     *ctx;
     uint32_t (*rd32)(void *ctx, uint32_t mdp_off);
     void     (*wr32)(void *ctx, uint32_t mdp_off, uint32_t val);
+    A740_MPO_LUT_CACHE *lut_cache; /* NULL means no residency guarantee. */
 } A740_MPO_HW_IO;
 
 typedef struct _A740_MPO_COMMIT_RESULT {
     uint32_t flush_written;  /* Value written to CTL0_FLUSH (0 if no-op) */
-    uint32_t fast_iflip;     /* 1 if address-only Independent Flip fast-path was used */
+    uint32_t fast_iflip;     /* 1 for an independent SSPP update with unchanged mixer routing */
     uint32_t full_reconfig;  /* 1 if full CTL/LM/SSPP atomic reconfig was performed */
     uint32_t layer_flushed_mask; /* Bit (1<<layer_index) for layers whose regs changed */
 } A740_MPO_COMMIT_RESULT;
@@ -319,6 +373,7 @@ void a740_mpo_build_single_plane_plan(
     uint32_t pitch_bytes,
     uint32_t iova_base,
     uint32_t right_uses_src_xy,
+    uint32_t layer_index,
     A740_MPO_FRAME_PLAN *out_plan
 );
 

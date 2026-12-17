@@ -54,6 +54,14 @@ static void TestApertureResults(void)
 
 int main(void)
 {
+    uint64_t args[8] = {2, 1, 0x731, 1, 1, 1, 1, 1};
+    assert(A740PasPending(args[0]) && !A740PasWakeAck(args, 0));
+    assert(!A740PasPending(0) && !A740PasPending(UINT64_MAX));
+    args[0] = 3;
+    assert(A740PasPending(args[0]) && !A740PasWakeAck(args, 16));
+    assert(A740PasWakeAck(args, 0) && args[0] == 0x42002401u);
+    assert(args[1] == 1 && args[2] == 0x731);
+    for (unsigned i = 3; i < 8; ++i) assert(!args[i]);
     TestExplicitSkips();
     TestApertureResults();
     puts("PASS: target-specific SCM skips and CP aperture status handling");

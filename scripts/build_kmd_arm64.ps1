@@ -91,7 +91,7 @@ $files = @('a740_sched.c', 'ddi.c', 'disp.c', 'disp_mpo.c', 'dp.c', 'eng.c', 'hw
 foreach ($f in $files) {
     $o = Join-Path $OutDir ($f -replace '\.c$', '.obj')
     Write-Host "compile $f"
-    & $cl /nologo /c /kernel /Zl /GS /W3 /WX /external:W0 /Oi /O2 /Zi @defs @inc "/Fo$o" "/Fd$OutDir\ext.pdb" (Join-Path $src $f)
+    & $cl /nologo /c /kernel /Zl /GS /W4 /WX /external:W0 /Oi /O2 /Zi @defs @inc "/Fo$o" "/Fd$OutDir\ext.pdb" (Join-Path $src $f)
     if ($LASTEXITCODE) { throw "cl failed $f rc=$LASTEXITCODE" }
     $objs += $o
 }

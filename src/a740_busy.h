@@ -13,11 +13,17 @@ static inline uint64_t A740BusyElapsedUs(uint64_t delta, uint64_t elapsed_us)
 }
 
 #define A740_PID_MAX_DEBT_US 60000u
+#define A740_PID_MAX_ADVANCE_US 30000
+#define A740_TELEMETRY_MIN_TIMER_US 400u
 
-static inline uint32_t A740BusyAccumulateDebt(uint32_t pending, uint32_t added)
+/* Both operands fit in 32 bits. Timer overrun is a credit against
+ * the next sample, so add before clamping in a signed, wider type. */
+static inline int32_t A740BusyAccumulateDebt(int64_t pending, int64_t added)
 {
-    uint64_t sum = (uint64_t)pending + added;
-    return sum > A740_PID_MAX_DEBT_US ? A740_PID_MAX_DEBT_US : (uint32_t)sum;
+    int64_t sum = pending + added;
+    if (sum < -A740_PID_MAX_ADVANCE_US) return -A740_PID_MAX_ADVANCE_US;
+    if (sum > A740_PID_MAX_DEBT_US) return A740_PID_MAX_DEBT_US;
+    return (int32_t)sum;
 }
 
 /* The last PID receives the rounding remainder so per-PID charging conserves

@@ -3,21 +3,78 @@
 #include <stdint.h>
 #include "../src/disp_flip_sync.h"
 
+static void test_panel_timing(void) {
+    const uint32_t line = 572u, fast = 2310u * line, slow = 4620u * line;
+    const uint32_t fetch = fast - 25u * line + 1u;
+    uint32_t retimed = a740_dpu_retime_fetch(fetch, fast, slow);
+    assert(retimed == slow - 25u * line + 1u);
+    assert(a740_dpu_retime_fetch(retimed, slow, fast) == fetch);
+    assert(!a740_dpu_retime_fetch(0, fast, slow));
+    assert(!a740_dpu_retime_fetch(UINT32_MAX, fast, slow));
+    assert(!a740_dpu_retime_fetch(1u, slow, fast));
+    assert(a740_dpu_blank_line(109u, 2198u, 140u, 2172u));
+    assert(!a740_dpu_blank_line(110u, 2198u, 140u, 2172u));
+    assert(a740_dpu_blank_line(2173u, 2198u, 140u, 2172u));
+    /* The same line can be active on a taller panel. */
+    assert(!a740_dpu_blank_line(2173u, 2310u, 140u, 2276u));
+    assert(a740_dpu_blank_line(2277u, 2310u, 140u, 2276u));
+    assert(a740_dpu_blank_line(4619u, 4620u, 140u, 2276u));
+    assert(!a740_dpu_blank_line(UINT32_MAX, 2310u, 140u, 2276u));
+    assert(!a740_dpu_blank_line(0u, 2310u, 0u, 0u));
+}
+
+static void test_panel_arm_window(void) {
+    const uint32_t fetch = 2200u * 627u, enabled = 1u << 31;
+    assert(a740_mpo_retry_current(42, 42, 40));
+    assert(!a740_mpo_retry_current(42, 44, 40));
+    assert(!a740_mpo_retry_current(42, 42, 42));
+    assert(!a740_mpo_retry_current(0, 0, 40));
+    assert(!a740_mpo_retry_current(43, 43, 40));
+    assert(a740_mpo_retry_current(42, 42, 0)); /* splash replaced the desktop */
+    /* An unrelated pipe can proceed. A pending pipe cannot, even on the
+     * last permitted attempt or with the frame counter advancing. */
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        assert(!a740_dpu_can_arm(3, 2, attempt, 2400, 627, fetch, enabled));
+    }
+    assert(a740_dpu_can_arm(1, 2, 2198, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 2199, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 2400, 2400, 627, fetch, enabled));
+    assert(a740_dpu_can_arm(0, 2, 2238, 2400, 627, 0, 0));
+    assert(!a740_dpu_can_arm(0, 2, 2239, 2400, 627, 0, 0));
+    assert(!a740_dpu_can_arm(UINT32_MAX, 2, 0, 2400, 627, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 0, fetch, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 627, UINT32_MAX, enabled));
+    assert(!a740_dpu_can_arm(0, 2, 0, 2400, 627, fetch, UINT32_MAX));
+}
+
 static void test_dpu_latch_confirmation(void) {
     const uint32_t mask = 0x3u; /* VIG0 + VIG1 */
 
-    /* CTL_FLUSH is authoritative even when the frame counter advances. */
-    assert(!a740_dpu_is_flip_latched(mask, mask, 100u, 100u));
-    assert(!a740_dpu_is_flip_latched(mask, mask, 101u, 100u));
-    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u));
-    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u));
-    assert(!a740_dpu_is_flip_latched(UINT32_MAX, mask, 101u, 100u));
-    assert(!a740_dpu_is_flip_latched(0u, mask, UINT32_MAX, 100u));
+    /* Early software VSync before real VBlank: CTL_FLUSH still armed AND frame counter unchanged -> NOT latched */
+    assert(a740_dpu_is_flip_latched(mask, mask, 100u, 100u) == 0);
 
-    /* Without a mask, use the frame count, including wraparound. */
-    assert(!a740_dpu_is_flip_latched(0u, 0u, 100u, 100u));
-    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u));
-    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, UINT32_MAX));
+    /* Real VBlank occurred: CTL_FLUSH self-cleared by hardware -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0u, mask, 100u, 100u) == 1);
+
+    /* Unrelated plane bits still set in CTL_FLUSH, our layer bits cleared -> LATCHED */
+    assert(a740_dpu_is_flip_latched(0x1800u, mask, 101u, 100u) == 1);
+
+    /* SM8550 DPU9 PROG_FETCH deadline miss: INTF_1 frame counter incremented (100->101)
+     * BUT our CTL_FLUSH bits (0x3) are STILL armed -> hardware is STILL scanning the old
+     * front buffer for frame 101 -> MUST return 0 (NOT latched!) */
+    for (uint32_t frame = 101u; frame <= 103u; ++frame) {
+        assert(a740_dpu_is_flip_latched(mask, mask, frame, 100u) == 0);
+    }
+
+    /* Without flush mask (active_flush_mask == 0), fall back to frame counter (including wraparound) */
+    assert(a740_dpu_is_flip_latched(0u, 0u, 100u, 100u) == 0);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 101u, 100u) == 1);
+    assert(a740_dpu_is_flip_latched(0u, 0u, 0u, 0xFFFFFFFFu) == 1);
+
+    /* A powered-down display can return invalid register values. */
+    assert(!a740_dpu_is_flip_latched(UINT32_MAX, mask, 101u, 100u));
+    assert(!a740_dpu_is_flip_latched(UINT32_MAX, 0u, 101u, 100u));
+    assert(!a740_dpu_is_flip_latched(0u, mask, UINT32_MAX, 100u));
 
     /* DP staging needs both events before the buffer is reusable. */
     assert(!a740_dp_staging_latched(0u, mask, 100u, 100u));
@@ -119,6 +176,12 @@ static void test_three_stage_flip_protocol(void) {
     sim_commit(&s, 2, 13u, 1);
     /* Early VSync before frame 14 -> MUST still report 1 so DWM doesn't overwrite frame 1! */
     assert(sim_vsync(&s, mask, mask, 13u) == 1);
+    /* During blanking, even four software ticks cannot retire a pending
+     * frame. Resume must wait for the matching hardware flush. */
+    for (unsigned tick = 0; tick < 4; ++tick) {
+        assert(sim_vsync(&s, mask, mask, 13u) == 1);
+        assert(s.flush_pending_seq != 0);
+    }
     /* Frame 14 VBlank -> now safely reports 2! */
     assert(sim_vsync(&s, 0u, mask, 14u) == 2);
 
@@ -128,6 +191,29 @@ static void test_three_stage_flip_protocol(void) {
     assert(sim_vsync(&s, 0u, mask, 15u) == 3);
 
     printf("[PASS] test_three_stage_flip_protocol\n");
+}
+
+static void test_scanout_fence_retries(void) {
+    A740_SCAN_WAIT wait = {0};
+    /* All planes and replacements, including the second unresolved fence,
+     * use the same unlocked wait. Never overwrite the last live kick. */
+    for (uint32_t f = 1; f <= 8; ++f)
+        assert(a740_scan_wait_next(&wait, f, 40) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 9, 40) == A740_SCAN_REQUEUE);
+
+    wait = (A740_SCAN_WAIT){0};
+    for (unsigned i = 0; i < 40; ++i)
+        assert(a740_scan_wait_next(&wait, 42, 40) == A740_SCAN_WAIT_SLICE);
+    A740_SCAN_WAIT replaced = wait;
+    assert(a740_scan_wait_next(&wait, 42, 40) == A740_SCAN_TIMEOUT);
+    assert(a740_scan_wait_next(&replaced, 43, 40) == A740_SCAN_REQUEUE);
+
+    /* A second plane which used only part of the budget gets another turn. */
+    wait = (A740_SCAN_WAIT){0};
+    assert(a740_scan_wait_next(&wait, 99, 2) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 77, 2) == A740_SCAN_WAIT_SLICE);
+    assert(a740_scan_wait_next(&wait, 77, 2) == A740_SCAN_REQUEUE);
+    printf("[PASS] test_scanout_fence_retries\n");
 }
 
 static void test_target_aware_flip_wait_abort(void) {
@@ -185,6 +271,17 @@ static void test_present_target_primary_guard(void) {
 }
 
 static void test_bo_scan_wait_predicate(void) {
+    /* V1: a staged replacement can span two hardware boundaries and
+     * 25 ms of producer + CPU work. No extension for an idle queue. */
+    for (uint32_t hz = 30; hz <= 120; hz *= 2) {
+        uint32_t frame = (10000000u + hz - 1u) / hz;
+        assert(a740_panel_latch_budget(hz) >= frame + 40000u);
+        assert(a740_scanout_wait_budget(25, hz, 1) == 250000u + 2u * frame);
+        assert(a740_scanout_wait_budget(25, hz, 0) == 250000u);
+    }
+    assert(a740_scanout_wait_budget(UINT32_MAX, 0, 1) < 1000000u);
+    assert(a740_scanout_wait_budget(0, 144, 0) == 250000u);
+
     /* 1. BO not scanning or pending -> no wait */
     assert(a740_disp_bo_scan_wait_needed(0, 0, 0, 0, 0) == 0);
     assert(a740_disp_bo_scan_wait_needed(0, 0, 1, 1, 1) == 0);
@@ -211,12 +308,15 @@ static void test_bo_scan_wait_predicate(void) {
 }
 
 int main(void) {
+    test_panel_timing();
+    test_panel_arm_window();
     test_dpu_latch_confirmation();
     test_mpo3_single_plane_validation();
     test_three_stage_flip_protocol();
+    test_scanout_fence_retries();
     test_target_aware_flip_wait_abort();
     test_present_target_primary_guard();
     test_bo_scan_wait_predicate();
-    printf("ALL 6 disp_flip_sync HOST SUITES PASSED!\n");
+    printf("ALL 9 disp_flip_sync HOST SUITES PASSED!\n");
     return 0;
 }

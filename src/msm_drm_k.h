@@ -70,13 +70,14 @@ struct drm_msm_param {
 
 #define MSM_BO_SCANOUT         0x00000001
 #define MSM_BO_GPU_READONLY    0x00000002
+#define MSM_BO_NO_SHARE        0x00000004
 #define MSM_BO_CACHE_MASK      0x000f0000
 #define MSM_BO_CACHED          0x00010000
 #define MSM_BO_WC              0x00020000
 #define MSM_BO_UNCACHED        0x00040000
 #define MSM_BO_CACHED_COHERENT 0x00080000
 
-#define MSM_BO_FLAGS (MSM_BO_SCANOUT | MSM_BO_GPU_READONLY | MSM_BO_CACHE_MASK)
+#define MSM_BO_FLAGS (MSM_BO_SCANOUT | MSM_BO_GPU_READONLY | MSM_BO_NO_SHARE | MSM_BO_CACHE_MASK)
 
 struct drm_msm_gem_new {
     __u64 size;

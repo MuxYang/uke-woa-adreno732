@@ -10,6 +10,123 @@
 
 #include <stdint.h>
 
+/* Actual DMA ownership is independent of WDDM PresentId acknowledgements.
+ * Zero denotes the fixed splash/staging buffer. Never promote on a synthetic
+ * VSync timeout, only on observation of the corresponding cleared flush. */
+typedef struct {
+    uint64_t active, pending;
+    /* An ambiguous register overwrite is different from replacing an
+     * unprogrammed software snapshot. Only the former can still be live. */
+    uint64_t superseded[4];
+    uint32_t count, mask;
+} A740_SCAN_SLOT;
+
+static inline void a740_scan_latch(A740_SCAN_SLOT *s, uint32_t flush)
+{
+    if (s->mask && !(flush & s->mask)) {
+        s->active = s->pending;
+        s->pending = 0;
+        s->count = 0;
+        s->mask = 0;
+    }
+}
+
+static inline void a740_scan_arm(A740_SCAN_SLOT *s, uint64_t id,
+                                 uint32_t before, uint32_t written)
+{
+    a740_scan_latch(s, before);
+    if (written) {
+        /* The previous flush can latch between the read and the new
+         * register write. Keep its BO until the replacement latches.
+         * Multiple ambiguous overwrites require a conservative snapshot. */
+        if (s->mask && s->pending && s->pending != id && s->pending != s->active) {
+            uint32_t i, capacity = sizeof(s->superseded) / sizeof(s->superseded[0]);
+            for (i = 0; i < s->count && i < capacity; ++i)
+                if (s->superseded[i] == s->pending) break;
+            if (i == s->count) {
+                if (i < capacity) s->superseded[i] = s->pending;
+                ++s->count; /* capacity + 1 means unknown until latch */
+            }
+        }
+        s->pending = id;
+        s->mask |= written;
+    }
+}
+
+static inline int a740_scan_owns(const A740_SCAN_SLOT *s, uint64_t id)
+{
+    if (!id) return 0;
+    if (s->active == id || s->pending == id ||
+        s->count > sizeof(s->superseded) / sizeof(s->superseded[0])) return 1;
+    for (uint32_t i = 0; i < s->count; ++i)
+        if (s->superseded[i] == id) return 1;
+    return 0;
+}
+
+/* An old wake must never resurrect a retired, superseded or already
+ * committed snapshot. Odd sequence numbers mean a writer is active. */
+static inline int a740_mpo_retry_current(int32_t retry, int32_t current, int32_t committed)
+{
+    return retry != 0 && !(retry & 1) && retry == current && retry != committed;
+}
+
+/* Interrupt-time units. Leave room for one complete refresh and a late
+ * wake at low refresh rates. An invalid mode must still have a finite cap. */
+static inline uint32_t a740_panel_frame_ticks(uint32_t hz)
+{
+    if (hz < 30u || hz > 144u) hz = 30u;
+    return (10000000u + hz - 1u) / hz;
+}
+
+static inline uint32_t a740_panel_latch_budget(uint32_t hz)
+{
+    uint32_t ticks = a740_panel_frame_ticks(hz) + 40000u;
+    return ticks < 240000u ? 240000u : ticks;
+}
+
+/* V1 has no retirement result. When an application has a replacement in
+ * flight, allow a previous latch and a new latch around its producer/copy
+ * budget. This is a single absolute bound, never renewed on a wake. */
+static inline uint32_t a740_scanout_wait_budget(uint32_t ms, uint32_t hz, int replacing)
+{
+    if (!ms || ms > 40u) ms = 25u;
+    return ms * 10000u + (replacing ? 2u * a740_panel_frame_ticks(hz) : 0u);
+}
+
+/* INTF counts pixels, with an inclusive last active pixel. Keep the last
+ * 30 lines of back porch clear for the first fetch after an SMMU switch. */
+static inline int a740_dpu_blank_line(uint32_t line, uint32_t vtotal,
+                                      uint32_t first, uint32_t last)
+{
+    return first < last && last < vtotal && line < vtotal &&
+           (line > last || (first > 30u && line < first - 30u));
+}
+
+/* Uke switches refresh rate by extending vertical front porch. Preserve
+ * the boot-programmed fetch lead, including the sub-line pixel offset. */
+static inline uint32_t a740_dpu_retime_fetch(uint32_t fetch, uint32_t old_period,
+                                            uint32_t new_period)
+{
+    if (!fetch || fetch >= old_period || old_period - fetch >= new_period) return 0u;
+    return new_period - (old_period - fetch);
+}
+
+/* Both immediate and worker submissions must respect the same fetch window.
+ * An expired software wait cannot make a pending hardware flush safe. */
+static inline int a740_dpu_can_arm(uint32_t flush, uint32_t mask, uint32_t line,
+                                  uint32_t vtotal, uint32_t htotal,
+                                  uint32_t fetch, uint32_t config)
+{
+    if (flush == UINT32_MAX || (flush & mask) != 0u ||
+        htotal == 0u || htotal == UINT16_MAX || line >= vtotal ||
+        fetch == UINT32_MAX || config == UINT32_MAX) return 0;
+    uint32_t deadline = fetch / htotal;
+    if (deadline < 2u || deadline >= vtotal || !(config & (1u << 31))) {
+        deadline = vtotal > 160u ? vtotal - 160u : vtotal;
+    }
+    return line + 1u < deadline;
+}
+
 /* Reusing a DP staging slot requires both independent hardware observations. */
 static inline int a740_dp_staging_latched(uint32_t flush, uint32_t mask,
                                           uint32_t frame, uint32_t before)
@@ -91,7 +208,29 @@ static inline int a740_mpo3_validate_single_plane(
     return 1;
 }
 
-/* Target-aware abort predicate for DispWaitFlipFence():
+/* One budget per worker dispatch, shared across planes and replacements.
+ * Only a producer that used the entire budget may time out. Give a newer
+ * producer a fresh dispatch instead of charging it for an older frame. */
+typedef struct {
+    uint32_t fence, producers, slices;
+} A740_SCAN_WAIT;
+
+enum { A740_SCAN_WAIT_SLICE, A740_SCAN_REQUEUE, A740_SCAN_TIMEOUT };
+
+static inline int a740_scan_wait_next(A740_SCAN_WAIT *s, uint32_t fence, uint32_t max_slices)
+{
+    if (fence != s->fence) {
+        s->fence = fence;
+        ++s->producers;
+    }
+    if (s->slices >= max_slices)
+        return s->producers == 1 ? A740_SCAN_TIMEOUT : A740_SCAN_REQUEUE;
+    if (s->producers > 8u) return A740_SCAN_REQUEUE;
+    ++s->slices;
+    return A740_SCAN_WAIT_SLICE;
+}
+
+/* Target-aware abort predicate for scanout fence waits:
  * Target 0 (internal DSI) checks tgt0_blank; Target 1 (external DP) checks dp_active/dp_visible
  * and MUST NEVER abort when Target 0 is blanked in Second-screen-only mode! */
 static inline int a740_disp_flip_wait_aborted(
@@ -138,7 +277,7 @@ static inline int a740_disp_present_matches_target(
  * external DP) is currently scanning or has armed in CTL_FLUSH.
  *
  * Returns:
- *   2 : active scanout BO with a DIFFERENT pending replacement BO armed in CTL_FLUSH
+ *   2 : active scanout BO with a DIFFERENT replacement armed (including a fixed CPU buffer)
  *       (wait for hardware VBlank latch; caller can use longer wake cap).
  *   1 : must wait (BO is armed as pending, or active with queued flip / non-compositor client).
  *  -1 : compositor (allow_no_flip_skip != 0) self-deadlock skip (no replacement flip in flight).

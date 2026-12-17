@@ -6,6 +6,29 @@
 #define A740_SCM_GPU_INIT_REGS_FID  0x42002801u
 #define A740_SCM_CP_APERTURE_FID    0x42000C1Bu
 
+/* PAS owns any shared metadata until the call returns a terminal result. */
+typedef enum {
+    A740_ZAP_OFF,
+    A740_ZAP_RUNNING,
+    A740_ZAP_PENDING
+} A740_ZAP_STATE;
+
+static inline int A740PasPending(uint64_t result)
+{
+    return result == 1u || result == 2u || result == 3u;
+}
+
+static inline int A740PasWakeAck(uint64_t *regs, unsigned count)
+{
+    if (regs[0] != 3u || count >= 16u) return 0;
+    uint32_t call = (uint32_t)regs[2];
+    regs[0] = 0x42002401u;
+    regs[1] = 1u;
+    regs[2] = call;
+    for (unsigned i = 3; i < 8; ++i) regs[i] = 0;
+    return 1;
+}
+
 typedef enum {
     A740_SCM_APERTURE_FAILED,
     A740_SCM_APERTURE_PROGRAMMED,

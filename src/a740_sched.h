@@ -14,14 +14,35 @@
 #define A740_NR_RINGS            4u
 #define A740_MAX_SUBMITQUEUES    1024u
 #define A740_PREEMPT_MAGIC       0xAE399D6Eu /* Exact Linux A6XX_PREEMPT_RECORD_MAGIC */
-#ifdef ADRENO_TARGET_UKE
-#define A740_PREEMPT_RECORD_SIZE (2196u * 1024u) /* Exact Linux/UniXNU A732 gen7_11_0 (0x225000 = 549 pages) */
-#else
-#define A740_PREEMPT_RECORD_SIZE (4192u * 1024u) /* Exact Linux a7xx_catalog.c A740 (0x43050a01) */
-#endif
+/* Full Gen7 context record, including GMEM and the bin-resume state. */
+#define A740_PREEMPT_RECORD_SIZE (4192u * 1024u)
 #define A740_PREEMPT_SMMU_SIZE   4096u
 #define A740_SMMU_INFO_MAGIC     0x241350D5u /* Exact Linux GEN7_CP_SMMU_INFO_MAGIC */
 #define A740_RB_CNTL_DEFAULT     0x0000020Cu /* 32 KiB ring (8192 dwords), RPTR_WR_EN=1, BUFSZ=12 */
+
+/* Per-call ring pressure budget, sampled only on a failed space probe.
+ * Other submitters can now advance the ring between probes. A starved
+ * caller times out, but only an unchanged ring warrants GPU recovery. */
+typedef struct {
+    uint64_t deadline;
+    uint32_t submitted, rptr, tag;
+} A740_RING_WAIT;
+
+enum { A740_RING_RETRY, A740_RING_TIMEOUT, A740_RING_STALLED };
+
+static inline int A740RingFull(A740_RING_WAIT *w, uint64_t now100ns,
+                               uint32_t submitted, uint32_t rptr, uint32_t tag)
+{
+    if (!w->deadline) {
+        w->deadline = now100ns + 20000000ULL;
+        w->submitted = submitted;
+        w->rptr = rptr;
+        w->tag = tag;
+    }
+    if (now100ns < w->deadline) return A740_RING_RETRY;
+    return w->submitted == submitted && w->rptr == rptr && w->tag == tag
+         ? A740_RING_STALLED : A740_RING_TIMEOUT;
+}
 
 /* Adreno 740 KGSL-SMMU 39-bit IAS / 36-bit OAS / 4 KiB 3-level ARMv8 page tables */
 #define A740_VA_BITS             39u
@@ -33,9 +54,10 @@
 #define A740_VA_LIMIT            (1ULL << A740_VA_BITS)  /* 512 GiB per-process VA */
 #define A740_PA_LIMIT            (1ULL << A740_OAS_BITS) /* 64 GiB SM8550 SMMU OAS */
 
-/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 16..255=primary pool, 256..1279=extended pool */
+/* ASID space: 0=invalid/global, 1=kernel CB0, 2=GMU CB2, 3=preemption test, 16..255=primary pool, 256..1279=extended pool */
 #define A740_ASID_KERNEL_CB0     1u
 #define A740_ASID_GMU_CB2        2u
+#define A740_ASID_PREEMPT_TEST   3u
 #define A740_ASID_MIN            16u
 #define A740_ASID_MAX            255u
 #define A740_ASID_SLOTS          (A740_ASID_MAX - A740_ASID_MIN + 1u)
@@ -322,6 +344,7 @@ int  A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
 uint64_t A740GicPickHealRouter(uint64_t cur_router, uint64_t cur_mpidr);
 
 /* Map PoFx F-State (0..2) to GMU DCVS OPP level (9=680MHz, 5=401MHz, 1=124.8MHz) */
+uint32_t A740SharedFState(const uint8_t votes[3]);
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz);
 
 /* Validate MPO3 plane geometry & scaling against SM8550 DPU 9.0 QSEED4 limits */

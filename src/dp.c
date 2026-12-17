@@ -358,9 +358,9 @@ uint32_t a740_dp_build_supported_modes(const uint8_t *edid, size_t len,
                         unsigned pos = 4U;
                         unsigned end = (unsigned)dtd_off;
                         while (pos < end) {
-                            uint8_t hdr = blk[pos++];
-                            uint8_t tag = (uint8_t)((hdr >> 5) & 0x07U);
-                            uint8_t db_len = (uint8_t)(hdr & 0x1FU);
+                            uint8_t block_header = blk[pos++];
+                            uint8_t tag = (uint8_t)((block_header >> 5) & 0x07U);
+                            uint8_t db_len = (uint8_t)(block_header & 0x1FU);
                             if (pos + (unsigned)db_len > end) break;
                             if (tag == 2U) {
                                 for (unsigned j = 0U; j < (unsigned)db_len; j++) {
@@ -808,6 +808,8 @@ uint32_t a740_dp_audio_safe_to_exit_level(uint8_t lanes)
 
 static A740_DP_STATE    g_DpState;
 static KMUTEX           g_DpLock;
+static BOOLEAN          g_DpSuspended; /* g_DpLock */
+static volatile LONG    g_DpSleepingSink; /* HPD identity survives a clock stop */
 static BOOLEAN          g_DpLockInit = FALSE;
 static KSPIN_LOCK       g_DpIpcLock;
 static BOOLEAN          g_DpIpcInit = FALSE;
@@ -1297,6 +1299,7 @@ static BOOLEAN UkeUsbPhyRouteDpAux(LONG Lane)
 }
 #endif
 
+#ifndef ADRENO_TARGET_UKE
 /*
  * Check whether SM8550 DWC3 USB30 host controller (0x0A600000) is active with
  * an attached/training USB 2.0 (PORTSC0) or USB 3.0 (PORTSC1) hub/device.
@@ -1353,6 +1356,7 @@ static BOOLEAN DpDetectUsbDeviceAttached(DP_KERNEL_IO_CTX *k)
              mstr, snps, cmd, p0, p1, p1Pls, attached ? 1u : 0u);
     return attached;
 }
+#endif
 
 static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
 {
@@ -1381,6 +1385,10 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * same orientation/pin (e.g. USB-C PD power/VDM status resync from QcomUsb); verify DPCD link
      * status + EDID non-destructively first so live fullscreen apps don't black-flash or resize! */
     KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    if (g_DpSuspended) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        return;
+    }
     BOOLEAN pinMatchesActive = (pin == g_DpState.pin_assign) ||
                                (pin == A740_DP_PIN_C_4LANE && g_DpState.pin_assign == A740_DP_PIN_D_2LANE);
     BOOLEAN probeLink = ev->hpd_state != 0U && pin != A740_DP_PIN_NONE &&
@@ -1391,6 +1399,11 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         if (!DispDpQuiescePipelineBeforeClockGate()) return;
         KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
     }
+    if (g_DpSuspended) {
+        KeReleaseMutex(&g_DpLock, FALSE);
+        return;
+    }
+    BOOLEAN sleepingSink = InterlockedExchange(&g_DpSleepingSink, 0) != 0;
     wasConnected = g_DpState.connected ? TRUE : FALSE;
     DpKernelIoOpen(&kctx, &io);
 
@@ -1399,7 +1412,8 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
         g_DpState.orientation = orient;
         g_DpState.pin_assign = A740_DP_PIN_NONE;
         g_DpState.supported_mode_count = 0U;
-        if (wasConnected || g_DpState.link_trained || g_DpState.stream_active) {
+        if (sleepingSink) notifyHpd = TRUE;
+        if (wasConnected || g_DpState.link_trained || g_DpState.stream_active || g_DpState.clocks_active) {
             a740_dp_ctrl_teardown(&io, &g_DpState);
             notifyHpd = TRUE;
             notifyState = FALSE;
@@ -1438,7 +1452,7 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
             }
 
             KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
-            if (!g_DpState.link_trained || !g_DpState.clocks_active ||
+            if (g_DpSuspended || !g_DpState.link_trained || !g_DpState.clocks_active ||
                 orient != g_DpState.orientation || pin != g_DpState.pin_assign) {
                 KeReleaseMutex(&g_DpLock, FALSE);
                 return;
@@ -1698,7 +1712,7 @@ static VOID DpProcessAltModeEvent(const A740_DP_ALTMODE_EVENT *ev)
      * (e.g. rapid Dual-Mode switch or Short-HPD EDID change), hide connection via
      * g_DpHpdBounceHidden while bouncing disconnected->connected so QueryChildStatus
      * reports FALSE and Windows tears down stale EDID/mode caches cleanly! */
-    if (notifyHpd) {
+    if (notifyHpd || sleepingSink) {
         if (notifyState && wasConnected) {
             InterlockedExchange(&g_DpHpdBounceHidden, 1);
             DispNotifyDpHotplug(FALSE);
@@ -1787,6 +1801,8 @@ VOID DpInitAndProbe(VOID)
         KeInitializeMutex(&g_DpLock, 0);
         g_DpLockInit = TRUE;
     }
+    g_DpSuspended = FALSE;
+    g_DpSleepingSink = 0;
     if (!g_DpIpcInit) {
         KeInitializeSpinLock(&g_DpIpcLock);
         KeInitializeEvent(&g_DpWorkEvent, SynchronizationEvent, FALSE);
@@ -2092,7 +2108,7 @@ VOID DpStopVideoStream(VOID)
     KeReleaseMutex(&g_DpLock, FALSE);
 }
 
-NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
+static NTSTATUS DpAudioConfigureLocked(uint32_t sample_rate_hz, uint32_t channels,
                           uint32_t bits, BOOLEAN enable)
 {
     PHYSICAL_ADDRESS pa;
@@ -2209,6 +2225,98 @@ NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
     return STATUS_SUCCESS;
 }
 
+NTSTATUS DpAudioConfigure(uint32_t sample_rate_hz, uint32_t channels,
+                          uint32_t bits, BOOLEAN enable)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) return STATUS_INVALID_DEVICE_STATE;
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = g_DpSuspended ? (enable ? STATUS_DEVICE_NOT_READY : STATUS_SUCCESS) :
+        DpAudioConfigureLocked(sample_rate_hz, channels, bits, enable);
+    KeReleaseMutex(&g_DpLock, FALSE);
+    return status;
+}
+
+static NTSTATUS DpPowerDownLink(BOOLEAN Suspend)
+{
+    KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = STATUS_SUCCESS;
+    if (Suspend) g_DpSuspended = TRUE;
+    if (g_DpState.connected || g_DpState.link_trained ||
+        g_DpState.stream_active || g_DpState.clocks_active) {
+        DP_KERNEL_IO_CTX kctx;
+        A740_DP_HW_IO io;
+        /* A power transition is not an unplug. Preserve EDID and modes
+         * until the first fresh HPD event confirms or removes this sink. */
+        ULONG edidLength = g_DpState.edid_len;
+        DpKernelIoOpen(&kctx, &io);
+        if (!kctx.DispCcVa || !kctx.QmpVa || !kctx.DpVa) {
+            DpKernelIoClose(&kctx);
+            KeReleaseMutex(&g_DpLock, FALSE);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (g_DpState.connected) InterlockedExchange(&g_DpSleepingSink, 1);
+        a740_dp_ctrl_teardown(&io, &g_DpState);
+#ifdef ADRENO_TARGET_UKE
+        static const ULONG clocks[] = {
+            DISP_CC_MDSS_DPTX0_PIXEL0_CBCR, DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR,
+            DISP_CC_MDSS_DPTX0_LINK_CBCR, DISP_CC_MDSS_DPTX0_AUX_CBCR
+        };
+        for (ULONG i = 0; i < RTL_NUMBER_OF(clocks); ++i) {
+            if (DpRd32(kctx.DispCcVa, clocks[i]) & 1u) {
+                status = STATUS_IO_TIMEOUT;
+                g_DpState.clocks_active = 1;
+            }
+        }
+#endif
+        DpKernelIoClose(&kctx);
+        g_DpState.edid_len = edidLength;
+#ifdef ADRENO_TARGET_UKE
+        (void)UkeUsbPhyRouteDpAux(-1);
+#endif
+    }
+    g_DpState.orientation = A740_DP_ORIENT_NONE;
+    g_DpState.pin_assign = A740_DP_PIN_NONE;
+    g_DpState.active_link_rate = 0U;
+    g_DpState.active_lanes = 0U;
+    KeReleaseMutex(&g_DpLock, FALSE);
+    return status;
+}
+
+NTSTATUS DpIdleUnroutedLink(VOID)
+{
+    return DpPowerDownLink(FALSE);
+}
+
+NTSTATUS DpSuspendForPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_DpLockInit) return STATUS_INVALID_DEVICE_STATE;
+    NTSTATUS status = DpPowerDownLink(TRUE);
+    if (!NT_SUCCESS(status)) return status;
+    if (g_DpIpcInit) {
+        KIRQL irql;
+        KeAcquireSpinLock(&g_DpIpcLock, &irql);
+        g_DpHasPending = FALSE;
+        g_DpPendingPacked = 0u;
+        KeReleaseSpinLock(&g_DpIpcLock, irql);
+    }
+    InterlockedExchange(&g_DpHpdBounceHidden, 0);
+    LogPrint("dp: Dx power-down teardown complete (link_trained=0 clocks_active=0)\n");
+    return STATUS_SUCCESS;
+}
+
+VOID DpResumeFromPowerDown(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+    if (g_DpLockInit) {
+        KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
+        g_DpSuspended = FALSE;
+        KeReleaseMutex(&g_DpLock, FALSE);
+    }
+    DpRequestAltModeResync();
+}
+
 VOID DpStop(VOID)
 {
     if (g_DpAltModeReg != NULL) {
@@ -2232,7 +2340,7 @@ VOID DpStop(VOID)
             (VOID)DpAudioConfigure(0U, 0U, 0U, FALSE);
         }
         KeWaitForSingleObject(&g_DpLock, Executive, KernelMode, FALSE, NULL);
-        if (g_DpState.connected || g_DpState.link_trained || g_DpState.stream_active) {
+        if (g_DpState.connected || g_DpState.link_trained || g_DpState.stream_active || g_DpState.clocks_active) {
             DP_KERNEL_IO_CTX kctx;
             A740_DP_HW_IO io;
             DpKernelIoOpen(&kctx, &io);
@@ -2245,13 +2353,14 @@ VOID DpStop(VOID)
     g_DpState.audio_enabled = 0U;
     g_DpState.stream_active = 0U;
     g_DpState.connected = 0U;
+    InterlockedExchange(&g_DpSleepingSink, 0);
     g_DpState.link_trained = 0U;
     InterlockedExchange(&g_DpHpdBounceHidden, 0);
 }
 
 BOOLEAN DpIsConnected(VOID)
 {
-    return (g_DpState.connected && InterlockedCompareExchange(&g_DpHpdBounceHidden, 0, 0) == 0)
+    return ((g_DpState.connected || g_DpSleepingSink) && InterlockedCompareExchange(&g_DpHpdBounceHidden, 0, 0) == 0)
          ? TRUE : FALSE;
 }
 

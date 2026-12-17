@@ -137,9 +137,58 @@ static void test_rgba_and_lut(void)
     assert(dst_px[2] == expected);
 }
 
+static void test_scaled_pointer(void)
+{
+    const uint32_t modes[][2] = {{3048,2032}, {2560,1706}, {1920,1280}};
+    for (uint32_t rot = 1; rot <= 4; ++rot) {
+        int swap = a740_rot_is_portrait(rot);
+        for (size_t i = 0; i < sizeof(modes)/sizeof(modes[0]); ++i) {
+            A740_VIEWPORT v = a740_viewport(modes[i][swap], modes[i][!swap], 3048, 2032, rot);
+            assert(!v.x && !v.y && v.w == 3048 && v.h == 2032);
+        }
+        /* Pre-rotated DWM and unrotated applications must agree. */
+        assert(!a740_rot_needs_sw_transform(rot, 1920, 1080, 3048, 2032));
+        uint32_t sw = swap ? 1080 : 1920, sh = swap ? 1920 : 1080;
+        A740_VIEWPORT v = a740_viewport(sw, sh, 3048, 2032, rot);
+        assert(v.x == 0 && v.y == 158 && v.w == 3048 && v.h == 1714);
+        assert(abs((int)(v.w * 1080) - (int)(v.h * 1920)) <= 1920);
+        if (swap) assert(a740_rot_needs_sw_transform(rot, sw, sh, 3048, 2032) == rot);
+        /* Place a software cursor hotspot at the quarter-width / half-height
+         * boundary in pre-rotated space and verify it against actual pixels. */
+        uint32_t *src = calloc((size_t)sw * sh, 4);
+        uint32_t *dst = malloc(3048 * 2032 * 4);
+        assert(src && dst);
+        memset(dst, 0xaa, 3048 * 2032 * 4);
+        uint32_t sx = swap ? 540 : 480, sy = swap ? 480 : 540;
+        if (rot == 2 || rot == 3) sx = sw - 1 - sx;
+        if (rot == 3 || rot == 4) sy = sh - 1 - sy;
+        src[sy * sw + sx] = 0xffabcdef;
+        assert(a740_rot_blit_32x32(rot, (const uint8_t *)src, sw, sh, sw * 4,
+            (uint8_t *)dst, NULL, 3048, 2032, 3048 * 4, 1, 0, 0, NULL, NULL, NULL, g_tile));
+        assert(dst[1015 * 3048 + 762] == 0xffabcdef);
+        assert(dst[1014 * 3048 + 762] == 0 && dst[1015 * 3048 + 761] == 0);
+        for (uint32_t x = 0; x < 3048; ++x)
+            assert(!dst[157 * 3048 + x] && !dst[1872 * 3048 + x]);
+        free(src);
+        free(dst);
+    }
+    A740_VIEWPORT v = a740_viewport(1920, 1080, 2032, 3048, A740_ROT_90);
+    assert(v.x == 158 && v.y == 0 && v.w == 1714 && v.h == 3048);
+    v = a740_viewport(1024, 768, 3048, 2032, A740_ROT_IDENTITY);
+    assert(v.x == 168 && v.w == 2710 && v.h == 2032);
+    /* Stretch-to-fill eliminates both top/bottom (16:9) and left/right (4:3) bars */
+    v = a740_viewport_ex(1920, 1080, 3048, 2032, A740_ROT_IDENTITY, 1u);
+    assert(v.x == 0 && v.y == 0 && v.w == 3048 && v.h == 2032);
+    v = a740_viewport_ex(1440, 1080, 3048, 2032, A740_ROT_IDENTITY, 1u);
+    assert(v.x == 0 && v.y == 0 && v.w == 3048 && v.h == 2032);
+    v = a740_viewport_ex(1920, 1080, 3048, 2032, A740_ROT_IDENTITY, 0u);
+    assert(v.x == 0 && v.y == 158 && v.w == 3048 && v.h == 1714);
+}
+
 int main(void)
 {
     test_enum_and_cofunc();
+    test_scaled_pointer();
     /* Odd non-multiple-of-32 dimensions */
     test_rot_exact(73u, 45u, A740_ROT_90);
     test_rot_exact(73u, 45u, A740_ROT_180);

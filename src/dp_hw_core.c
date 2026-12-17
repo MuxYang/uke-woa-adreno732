@@ -2265,7 +2265,13 @@ void a740_dp_ctrl_teardown(const A740_DP_HW_IO *io, A740_DP_STATE *st)
         a740_dp_aux_deinit_hw(io);
     }
 
+#ifdef ADRENO_TARGET_UKE
+    /* HPD arrives over USB-C IPC. No DPTX AUX clock is needed for wake. */
+    a740_dispcc_disable_dp_clks(io, 1U);
+#else
     a740_dispcc_disable_dp_clks(io, 0U);
+#endif
+    st->clocks_active = 0U;
 #ifndef ADRENO_TARGET_UKE
     /* Reconfigure PS5169 to USB-only BEFORE clearing QMP_DP_COM_DP_MODE -> QMP_DP_COM_USB3_MODE
      * so QMP[0x0000] bit 1 acts as the final atomic ownership release barrier for QcomUsb! */

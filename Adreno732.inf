@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
 Provider=%Provider%
-DriverVer   = 12/12/2026,2.18.4.3
+DriverVer   = 12/15/2026,2.19.4.13
 CatalogFile=Adreno732.cat
 PnpLockdown=1
 
@@ -21,11 +21,15 @@ adreno740_d3d11umd.dll=1
 adreno740_d3d12umd.dll=1
 vulkan_freedreno.dll=1
 adreno740_ogl.dll=1
+adreno740_ogl_zink.dll=1
+adreno740_ogl_freedreno.dll=1
 freedreno_icd.aarch64.json=1
 adreno740_d3d11umd_x86.dll=1
 adreno740_d3d12umd_x86.dll=1
 vulkan_freedreno_x86.dll=1
 adreno740_ogl_x86.dll=1
+adreno740_ogl_zink_x86.dll=1
+adreno740_ogl_freedreno_x86.dll=1
 freedreno_icd.x86.json=1
 
 [Manufacturer]
@@ -48,6 +52,8 @@ adreno740_d3d11umd.dll
 adreno740_d3d12umd.dll
 vulkan_freedreno.dll
 adreno740_ogl.dll
+adreno740_ogl_zink.dll
+adreno740_ogl_freedreno.dll
 freedreno_icd.aarch64.json
 
 [Adreno732_Umd32]
@@ -55,6 +61,8 @@ adreno740_d3d11umd_x86.dll
 adreno740_d3d12umd_x86.dll
 vulkan_freedreno_x86.dll
 adreno740_ogl_x86.dll
+adreno740_ogl_zink_x86.dll
+adreno740_ogl_freedreno_x86.dll
 freedreno_icd.x86.json
 
 [Adreno732_AddReg]
@@ -89,6 +97,12 @@ StartType=3
 ErrorControl=1
 LoadOrderGroup=Video
 ServiceBinary=%12%\Adreno732.sys
+AddReg=Adreno732_Power
+
+[Adreno732_Power]
+HKR,Parameters,GpuD3PowerCollapse,0x00010003,1
+HKR,Parameters,DispPanelSleep,0x00010003,1
+HKR,Parameters,DispCollapseMdss,0x00010003,0
 
 [Strings]
 Provider="Uke"

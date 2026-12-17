@@ -346,8 +346,52 @@ static void test_stop_repair_and_ring_tags(void)
     assert(A740FenceTaggedRing(0, 0, 4u) == A740_NO_RING);
 }
 
+static void test_ring_wait_samples(void)
+{
+    int64_t queued = 0;
+    A740_RING_WAITS w = {0};
+    A740RingWaitEnd(&w, &queued, 200, 120000, 0u);
+    assert(!w.count);
+    A740RingWaitBegin(&queued, 1000);
+    A740RingWaitBegin(&queued, 1450);
+    A740RingWaitEnd(&w, &queued, 2000, 120000, 0u);
+    assert(!queued && w.total == 1000 && !w.over8ms);
+    A740RingWaitBegin(&queued, 3000);
+    A740RingWaitEnd(&w, &queued, 5001, 120000, 99u);
+    A740RingWaitBegin(&queued, 8000);
+    A740RingWaitEnd(&w, &queued, 15000, 120000, 0u);
+    assert(w.inFlight == 1u);
+    assert(w.total == 10001 && w.peak == 7000 && w.count == 3);
+    assert(w.over8ms == 2 && w.over16ms == 2 && w.over33ms == 1);
+    A740RingWaitBegin(&queued, 16000);
+    A740RingWaitEnd(&w, &queued, 100, 120000, 0u);
+    assert(!queued && w.count == 3);
+}
+
+static void test_bin_preemption(void)
+{
+    A740_SWITCH_MODE mode = A740_SWITCH_BIN;
+    assert(A740SwitchControl(mode) == 0x341u);
+    assert(A740_PREEMPT_RECORD_SIZE >= 4192u * 1024u);
+    assert(A740ResumedIbAdvanced(11u, 200u, 11u, 100u));
+    assert(!A740ResumedIbAdvanced(0u, 200u, 0u, 100u));
+    assert(!A740ResumedIbAdvanced(11u, 200u, 12u, 100u));
+    assert(!A740ResumedIbAdvanced(11u, 200u, 11u, 200u));
+    assert(!A740ResumedIbAdvanced(11u, 200u, 11u, 201u));
+    assert(!A740ResumedIbAdvanced(11u, UINT32_MAX, 11u, 100u));
+    assert(!A740ResumedIbAdvanced(11u, 200u, 11u, UINT32_MAX));
+    assert(!A740ResumedIbAdvanced(11u, 200u, 11u, 0u));
+    mode = A740SwitchFallback(mode);
+    assert(mode == A740_SWITCH_RING && A740SwitchControl(mode) == 1u);
+    mode = A740SwitchFallback(mode);
+    assert(mode == A740_SWITCH_SINGLE && !A740SwitchControl(mode));
+    assert(A740SwitchFallback(mode) == mode);
+}
+
 int main(void)
 {
+    test_bin_preemption();
+    test_ring_wait_samples();
     test_stop_repair_and_ring_tags();
     test_write_before_reconcile_and_stale_irq();
     test_readback_and_base_ordering();

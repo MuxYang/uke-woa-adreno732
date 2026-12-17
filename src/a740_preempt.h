@@ -8,6 +8,7 @@
 #define A740_CP_RB_BASE_HI 0x0801u
 #define A740_CP_RB_RPTR    0x0806u
 #define A740_CP_RB_WPTR    0x0807u
+#define A740_CP_IB1_REM_SIZE 0x092au
 #define A740_SWITCH_CNTL   0x08a0u
 #define A740_SWITCH_STOP   0x1u
 #define A740_SWITCH_ERROR  0x2u
@@ -19,6 +20,77 @@
 #define A740_RBBM_INT_MASK   0x0038u
 #define A740_RBBM_INT_STATUS 0x0201u
 #define A740_RBBM_INT_FENCE_BITS (1u << 20)
+
+/* One protocol for an entire CP lifetime. A suspended ring must be
+ * restored under the same policy even on a lower-priority switch. */
+typedef enum {
+    A740_SWITCH_BIN,
+    A740_SWITCH_RING,
+    A740_SWITCH_SINGLE
+} A740_SWITCH_MODE;
+
+static inline uint32_t A740SwitchControl(A740_SWITCH_MODE mode)
+{
+    if (mode == A740_SWITCH_BIN)
+        return A7XX_CP_CTX_SW_CNTL_STOP | A7XX_CP_CTX_SW_CNTL_LEVEL_BIN |
+               A7XX_CP_CTX_SW_CNTL_USES_GMEM | A7XX_CP_CTX_SW_CNTL_SKIP_SAVE_REST;
+    return mode == A740_SWITCH_RING ? A7XX_CP_CTX_SW_CNTL_STOP : 0u;
+}
+
+static inline A740_SWITCH_MODE A740SwitchFallback(A740_SWITCH_MODE mode)
+{
+    return mode == A740_SWITCH_BIN ? A740_SWITCH_RING : A740_SWITCH_SINGLE;
+}
+
+/* BR writes this word only after installing the page table and pseudo
+ * registers, then clears it after both threads leave the list. */
+#define A740_IB_MARKER_DWORDS 4u
+static inline void A740WriteIbMarker(volatile uint32_t *ring, uint32_t mask,
+                                     uint32_t start, uint64_t address, uint32_t seq)
+{
+    ring[start & mask] = A740Pm4Type7(A740_CP_MEM_WRITE, 3u);
+    ring[(start + 1u) & mask] = (uint32_t)address;
+    ring[(start + 2u) & mask] = (uint32_t)(address >> 32);
+    ring[(start + 3u) & mask] = seq;
+}
+
+/* A restored IB can render several tiles without consuming a ring dword.
+ * Only accept forward IB progress within the same BR-marked submission.
+ * This does not relax the BR/BV yield-crossing checks. */
+static inline int A740ResumedIbAdvanced(uint32_t entry, uint32_t prior,
+                                        uint32_t live, uint32_t remaining)
+{
+    return entry != 0u && entry == live && prior != UINT32_MAX &&
+           remaining != 0u && remaining < prior;
+}
+
+/* Interrupt-synchronized. Measure from the first queued high-priority
+ * packet to confirmed ownership, including deferrals before STOP. */
+typedef struct {
+    uint64_t total, peak;
+    uint32_t count, over8ms, over16ms, over33ms, inFlight;
+} A740_RING_WAITS;
+
+static inline void A740RingWaitBegin(int64_t *queued, int64_t now)
+{
+    if (!*queued) *queued = now;
+}
+
+static inline void A740RingWaitEnd(A740_RING_WAITS *w, int64_t *queued,
+                                   int64_t now, int64_t frequency, uint32_t activeIb)
+{
+    int64_t start = *queued;
+    *queued = 0;
+    if (start <= 0 || start > now || frequency <= 0) return;
+    uint64_t dt = (uint64_t)(now - start);
+    w->count++;
+    if (activeIb) w->inFlight++;
+    w->total += dt;
+    if (dt > w->peak) w->peak = dt;
+    if (dt > (uint64_t)frequency / 120u) w->over8ms++;
+    if (dt > (uint64_t)frequency / 60u) w->over16ms++;
+    if (dt > (uint64_t)frequency / 30u) w->over33ms++;
+}
 
 typedef struct {
     uint64_t base;

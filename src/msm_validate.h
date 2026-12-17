@@ -8,6 +8,20 @@
 #define A740_SUBMIT_MAX_CMDS 512u
 #define A740_VMBIND_MAX_OPS  16384u
 
+/* A private KMT allocation cannot follow a GEM name into another device.
+ * An older UMD lacking NO_SHARE must receive a normal KMD allocation. */
+static __inline int MsmCanUseVidMm(__u32 flags)
+{
+    return (flags & (MSM_BO_NO_SHARE | MSM_BO_SCANOUT | TOPAZGPU_GEM_F_EXTERNAL_WC)) == MSM_BO_NO_SHARE;
+}
+
+/* A dedicated external buffer must have stable, shareable WC pages. Never
+ * route it through the display heuristics or VidMm's pageable backing. */
+static __inline int MsmValidExternalWc(__u32 flags)
+{
+    return (flags & ~MSM_BO_GPU_READONLY) == (MSM_BO_WC | TOPAZGPU_GEM_F_EXTERNAL_WC);
+}
+
 /* Protected GPU memory headroom tiers so heavy 3D apps can never starve dwm.exe ringbuffers:
  * - Critical processes (dwm.exe, csrss.exe, winlogon.exe, LogonUI.exe, kernel) get full maxBytes.
  * - Non-critical large BOs (> 4 MiB) & memory-hog medium BOs hit OOM at (maxBytes - 128 MiB).
@@ -70,6 +84,11 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
         need = (unsigned)sizeof(unsigned int);
         break;
     OP(TOPAZGPU_NR_WAIT_SCANOUT_IDLE, topazgpu_wait_scanout_idle);
+    OP(TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2, topazgpu_wait_scanout_idle_v2);
+    case TOPAZGPU_NR_WSI_PRESENT_READY:
+        return e->size == sizeof(struct topazgpu_wsi_present_ready) ? 0 : -22;
+    OP(TOPAZGPU_NR_PANEL_SCALING, topazgpu_panel_scaling);
+    OP(TOPAZGPU_NR_GET_MEM_STATS, topazgpu_mem_stats);
     OP(TOPAZGPU_NR_GEM_CLOSE, drm_gem_close);
     OP(TOPAZGPU_NR_GEM_FLINK, drm_gem_flink);
     OP(TOPAZGPU_NR_GEM_OPEN, drm_gem_open);
@@ -112,6 +131,13 @@ static __inline int MsmValidateEscape(const struct topazgpu_escape *e)
 #undef OP
 
     return e->size < need ? -22 : 0;
+}
+
+static __inline int MsmValidateScanoutV2(const struct topazgpu_wait_scanout_idle_v2 *w)
+{
+    if (w->reserved || (w->flags & ~(TOPAZGPU_SCANOUT_F_POLL_ONLY | TOPAZGPU_SCANOUT_F_DXGI_REPLACED)))
+        return -22;
+    return ((w->flags & TOPAZGPU_SCANOUT_F_DXGI_REPLACED) && !w->present_serial) ? -22 : 0;
 }
 
 static __inline int MsmUserRange(__u64 address, __u64 bytes, __u64 exclusive_limit)

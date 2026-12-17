@@ -110,10 +110,61 @@ static inline uint32_t a740_rot_needs_sw_transform(
     if (r == A740_ROT_IDENTITY) {
         return 0u;
     }
-    if (src_w == panel_w && src_h == panel_h) {
+    /* SmoothRotation also pre-rotates non-native modes. A quarter turn
+     * remains to be done only for a buffer in the opposite orientation. */
+    if (!a740_rot_is_portrait(r) || (src_w > src_h) == (panel_w > panel_h)) {
         return 0u;
     }
     return r;
+}
+
+typedef struct {
+    uint32_t x, y, w, h;
+} A740_VIEWPORT;
+
+/* Fit after any outstanding rotation. Round once to the nearest even extent
+ * so a 2560x1706 mode (3:2 within one output pixel) still fills 3048x2032. */
+static inline A740_VIEWPORT a740_viewport(uint32_t sw, uint32_t sh,
+                                          uint32_t pw, uint32_t ph, uint32_t rot)
+{
+    A740_VIEWPORT v = {0, 0, pw, ph};
+    if (!sw || !sh || !pw || !ph) {
+        v.w = v.h = 0;
+        return v;
+    }
+    if (a740_rot_is_portrait(rot)) {
+        uint32_t t = sw;
+        sw = sh;
+        sh = t;
+    }
+    uint64_t w = (uint64_t)sw * ph, h = (uint64_t)sh * pw;
+    if (w > h) {
+        uint64_t fit = ((h + sw) / sw) & ~1ULL;
+        if (fit < ph) v.h = fit ? (uint32_t)fit : (ph >= 2 ? 2u : 1u);
+    } else if (h > w) {
+        uint64_t fit = ((w + sh) / sh) & ~1ULL;
+        if (fit < pw) v.w = fit ? (uint32_t)fit : (pw >= 2 ? 2u : 1u);
+    }
+    v.x = ((pw - v.w) / 2u) & ~1u;
+    v.y = ((ph - v.h) / 2u) & ~1u;
+    return v;
+}
+
+/* Optional stretch-to-fill variant: when stretch_fill is non-zero, fills the
+ * entire physical panel (0,0..pw,ph) without letterbox or pillarbox bars. */
+static inline A740_VIEWPORT a740_viewport_ex(uint32_t sw, uint32_t sh,
+                                             uint32_t pw, uint32_t ph,
+                                             uint32_t rot, uint32_t stretch_fill)
+{
+    A740_VIEWPORT v = {0, 0, pw, ph};
+    if (!sw || !sh || !pw || !ph) {
+        v.w = v.h = 0;
+        return v;
+    }
+    if (stretch_fill) {
+        return v;
+    }
+    return a740_viewport(sw, sh, pw, ph, rot);
 }
 
 static inline uint32_t a740_rot_map_pixel(
@@ -153,7 +204,7 @@ static inline uint32_t a740_rot_map_pixel(
  *
  * Returns number of dirty tile-rows written to dst_fb.
  */
-static inline uint32_t a740_rot_blit_32x32(
+static inline uint32_t a740_rot_blit_32x32_ex(
     uint32_t rot,
     const uint8_t *src,
     uint32_t src_w,
@@ -170,80 +221,52 @@ static inline uint32_t a740_rot_blit_32x32(
     const uint32_t *lut_r,
     const uint32_t *lut_g,
     const uint32_t *lut_b,
-    uint32_t tile_buf[32][32]
+    uint32_t tile_buf[32][32],
+    uint32_t stretch_fill
 )
 {
     uint32_t dirty_spans = 0u;
     uint32_t ty, tx;
     int need_xform = (is_rgba || lut_active) ? 1 : 0;
 
-    if (src == NULL || dst_fb == NULL || src_pitch < 4u || fb_pitch < 4u || fb_w == 0u || fb_h == 0u) {
+    if (!src || !dst_fb || !src_w || !src_h || !fb_w || !fb_h ||
+        src_w > src_pitch / 4u || fb_w > fb_pitch / 4u) {
         return 0u;
     }
-    if (rot != A740_ROT_90 && rot != A740_ROT_180 && rot != A740_ROT_270) {
+    if (rot != A740_ROT_IDENTITY && rot != A740_ROT_90 && rot != A740_ROT_180 && rot != A740_ROT_270) {
         return 0u;
     }
 
+    A740_VIEWPORT v = a740_viewport_ex(src_w, src_h, fb_w, fb_h, rot, stretch_fill);
+    int swap = a740_rot_is_portrait(rot);
+    uint32_t rw = swap ? src_h : src_w, rh = swap ? src_w : src_h;
     for (ty = 0u; ty < fb_h; ty += 32u) {
         uint32_t th = (fb_h - ty < 32u) ? (fb_h - ty) : 32u;
+        uint32_t ys[32];
+        for (uint32_t r = 0; r < th; r++) {
+            uint32_t y = ty + r - v.y;
+            ys[r] = y < v.h ? (uint32_t)((uint64_t)y * rh / v.h) : rh;
+        }
         for (tx = 0u; tx < fb_w; tx += 32u) {
             uint32_t tw = (fb_w - tx < 32u) ? (fb_w - tx) : 32u;
             uint32_t r, c;
-
-            if (rot == A740_ROT_90) {
-                /* Physical (px, py) <- Logical (sx = (fb_h - 1) - py, sy = px).
-                 * Outer loop over c (px -> sy) keeps source row pointer fixed for all r in tile! */
-                for (c = 0u; c < tw; c++) {
-                    uint32_t sy = tx + c;
-                    if (sy >= src_h) {
-                        for (r = 0u; r < th; r++) tile_buf[r][c] = 0u;
+            /* Walk columns on quarter turns to read contiguous source pixels.
+             * Bars bypass the LUT so even nonzero gamma black stays black. */
+            for (c = 0; c < tw; c++) {
+                uint32_t x = tx + c - v.x;
+                uint32_t u = x < v.w ? (uint32_t)((uint64_t)x * rw / v.w) : rw;
+                for (r = 0; r < th; r++) {
+                    uint32_t y = ys[r];
+                    if (u == rw || y == rh) {
+                        tile_buf[r][c] = 0;
                         continue;
                     }
-                    const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * src_pitch);
-                    for (r = 0u; r < th; r++) {
-                        uint32_t sx = (fb_h - 1u) - (ty + r);
-                        uint32_t v = (sx < src_w) ? srow[sx] : 0u;
-                        if (need_xform) {
-                            v = a740_rot_map_pixel(v, is_rgba, lut_active, lut_r, lut_g, lut_b);
-                        }
-                        tile_buf[r][c] = v;
-                    }
-                }
-            } else if (rot == A740_ROT_270) {
-                /* Physical (px, py) <- Logical (sx = py, sy = (fb_w - 1) - px). */
-                for (c = 0u; c < tw; c++) {
-                    uint32_t sy = (fb_w - 1u) - (tx + c);
-                    if (sy >= src_h) {
-                        for (r = 0u; r < th; r++) tile_buf[r][c] = 0u;
-                        continue;
-                    }
-                    const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * src_pitch);
-                    for (r = 0u; r < th; r++) {
-                        uint32_t sx = ty + r;
-                        uint32_t v = (sx < src_w) ? srow[sx] : 0u;
-                        if (need_xform) {
-                            v = a740_rot_map_pixel(v, is_rgba, lut_active, lut_r, lut_g, lut_b);
-                        }
-                        tile_buf[r][c] = v;
-                    }
-                }
-            } else {
-                /* A740_ROT_180: Physical (px, py) <- Logical (sx = (fb_w - 1) - px, sy = (fb_h - 1) - py). */
-                for (r = 0u; r < th; r++) {
-                    uint32_t sy = (fb_h - 1u) - (ty + r);
-                    if (sy >= src_h) {
-                        for (c = 0u; c < tw; c++) tile_buf[r][c] = 0u;
-                        continue;
-                    }
-                    const uint32_t *srow = (const uint32_t *)(src + (size_t)sy * src_pitch);
-                    for (c = 0u; c < tw; c++) {
-                        uint32_t sx = (fb_w - 1u) - (tx + c);
-                        uint32_t v = (sx < src_w) ? srow[sx] : 0u;
-                        if (need_xform) {
-                            v = a740_rot_map_pixel(v, is_rgba, lut_active, lut_r, lut_g, lut_b);
-                        }
-                        tile_buf[r][c] = v;
-                    }
+                    uint32_t sx = swap ? y : u, sy = swap ? u : y;
+                    if (rot == A740_ROT_90 || rot == A740_ROT_180) sx = src_w - 1u - sx;
+                    if (rot == A740_ROT_270 || rot == A740_ROT_180) sy = src_h - 1u - sy;
+                    uint32_t px = ((const uint32_t *)(src + (size_t)sy * src_pitch))[sx];
+                    tile_buf[r][c] = need_xform ?
+                        a740_rot_map_pixel(px, is_rgba, lut_active, lut_r, lut_g, lut_b) : px;
                 }
             }
 
@@ -280,6 +303,32 @@ static inline uint32_t a740_rot_blit_32x32(
         }
     }
     return dirty_spans;
+}
+
+static inline uint32_t a740_rot_blit_32x32(
+    uint32_t rot,
+    const uint8_t *src,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_pitch,
+    uint8_t *dst_fb,
+    uint8_t *shadow,
+    uint32_t fb_w,
+    uint32_t fb_h,
+    uint32_t fb_pitch,
+    int force_all,
+    int is_rgba,
+    int lut_active,
+    const uint32_t *lut_r,
+    const uint32_t *lut_g,
+    const uint32_t *lut_b,
+    uint32_t tile_buf[32][32]
+)
+{
+    return a740_rot_blit_32x32_ex(rot, src, src_w, src_h, src_pitch,
+                                  dst_fb, shadow, fb_w, fb_h, fb_pitch,
+                                  force_all, is_rgba, lut_active,
+                                  lut_r, lut_g, lut_b, tile_buf, 0u);
 }
 
 #endif /* A740_DISP_ROTATE_H */

@@ -318,6 +318,12 @@ int A740PreemptIsHwAlreadyOnNextRing(uint64_t hw_rbase,
     return 0;
 }
 
+uint32_t A740SharedFState(const uint8_t votes[3])
+{
+    uint32_t state = votes[0] < votes[1] ? votes[0] : votes[1];
+    return state < votes[2] ? state : votes[2];
+}
+
 void A740IfpcFStateToOpp(uint32_t fstate, uint32_t *out_gpu_lvl, uint32_t *out_bw_lvl, uint64_t *out_freq_hz)
 {
 #ifdef ADRENO_TARGET_UKE
@@ -536,7 +542,7 @@ void A740AsidPoolInit(A740_ASID_POOL *pool)
     for (i = 0u; i < 4u; i++) {
         pool->bitmap[i] = 0ULL;
     }
-    /* Reserve ASIDs 0..15 (0=global, 1=kernel CB0, 2=GMU CB2, 3..15=system reserved) */
+    /* Reserve ASIDs 0..15 (0=global, 1=kernel CB0, 2=GMU CB2, 3=preemption test, 4..15=system reserved) */
     pool->bitmap[0] = 0x0000FFFFULL;
     pool->active_count = 0u;
 }
@@ -1079,13 +1085,17 @@ uint32_t A740DcvsApplyDownscaleHold(uint32_t current, uint32_t requested,
 uint32_t A740DcvsComputeWaitMs(int hw_ready, int hw_wedged, uint32_t active_fstate,
                                int gpu_inactive, uint32_t gpu_cool_state, int wake_boost_pending)
 {
+    if (!hw_ready || hw_wedged) {
+        /* Never tight-spin on a pending wake boost while hardware is unavailable/wedged. */
+        return A740_DCVS_WAIT_INFINITE;
+    }
     if (wake_boost_pending != 0) {
         return 0u;
     }
-    if (!hw_ready || hw_wedged || active_fstate != 0u || gpu_inactive != 0) {
+    if (active_fstate != 0u || gpu_inactive != 0) {
         /* If GPU is cooling down from thermal throttling while healthy, check every 500 ms until cool=0;
          * otherwise sleep indefinitely (0 Hz wakeups) until next submission or F0 resume wakes g_DcvsWakeEvent! */
-        if (hw_ready && !hw_wedged && gpu_cool_state > 0u) {
+        if (gpu_cool_state > 0u) {
             return A740_DCVS_COOLDOWN_POLL_MS;
         }
         return A740_DCVS_WAIT_INFINITE;

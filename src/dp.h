@@ -555,6 +555,9 @@ uint32_t a740_dp_audio_safe_to_exit_level(uint8_t lanes);
 /* Kernel hardware probe, Alt-Mode IPC & lifecycle hooks called by disp.c */
 VOID DpInitAndProbe(VOID);
 VOID DpRequestAltModeResync(VOID);
+NTSTATUS DpIdleUnroutedLink(VOID);
+NTSTATUS DpSuspendForPowerDown(VOID);
+VOID DpResumeFromPowerDown(VOID);
 VOID DpStop(VOID);
 BOOLEAN DpIsConnected(VOID);
 BOOLEAN DpGetEdid(PUCHAR OutBuf, ULONG BufLen, PULONG OutLen);

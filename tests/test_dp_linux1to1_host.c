@@ -924,6 +924,12 @@ static void test_dp_sink_training_and_video(void)
     /* Scenario C: Clean Disconnect Teardown */
     a740_dp_ctrl_teardown(&io, &st);
     assert(st.link_trained == 0U && st.stream_active == 0U);
+#ifdef ADRENO_TARGET_UKE
+    assert((hw.dispcc[DISP_CC_MDSS_DPTX0_AUX_CBCR / 4U] & 0x80000001U) == 0x80000000U);
+    assert((hw.dispcc[DISP_CC_MDSS_DPTX0_LINK_CBCR / 4U] & 0x80000001U) == 0x80000000U);
+    assert((hw.dispcc[DISP_CC_MDSS_DPTX0_LINK_INTF_CBCR / 4U] & 0x80000001U) == 0x80000000U);
+    assert(hw.qmp[(QMP_V3_DP_PHY_BASE + QSERDES_DP_PHY_PD_CTL) / 4U] == DP_PHY_PD_CTL_PSR_PWRDN);
+#endif
     assert((hw.dp[(SM8550_DP_LINK_OFFSET + DP_LINK_MAINLINK_CTRL) / 4U] & DP_MAINLINK_CTRL_ENABLE) == 0U);
     assert((hw.dispcc[DISP_CC_MDSS_DPTX0_PIXEL0_CBCR / 4U] & 0x80000000U) != 0U);
 #ifndef ADRENO_TARGET_UKE
