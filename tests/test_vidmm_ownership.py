@@ -46,6 +46,9 @@ MODEL = r"""
 #define BO_MAX 4
 #define MSM_BO_IDLE_TICKS 20000000u
 #define LogPrint(...) ((void)0)
+#define MSM_VIDMM_DRAIN_TRIES 40u
+#define MSM_VIDMM_DRAIN_TICKS 200000000u
+#define MsmSleepUs(u) do { assert(!g_BoLock && shell.VidMmPaging); ++sleeps; } while (0)
 #define A740Time100ns() 100u
 #define UNREFERENCED_PARAMETER(x) (void)(x)
 #define WriteULongRelease(p, x) (*(p) = (x))
@@ -132,7 +135,7 @@ struct _AL {
     ULONGLONG VidMmGpuVa;
 };
 typedef struct { ULONG NumAllocations; A740_ALLOCATION **pAllocationList; } DXGKARG_DESTROYALLOCATION;
-static int g_BoLock, g_VmBindLock, fail_alloc, process_refs, timeout, fail_vma, fail_vb;
+static int g_BoLock, g_VmBindLock, fail_alloc, process_refs, timeout, sleeps, drains, recovering, fail_vma, fail_vb;
 static PVOID volatile g_VmBindLockOwner;
 static ULONG g_NextHandle = 3, g_NextScanId, g_BoCount, g_VidMmCommitCount, g_VidMmEvictCount;
 static ULONGLONG g_VidMmResidentBytes;
@@ -144,7 +147,9 @@ static void HwAsAddRef(A740_AS *as) { ++as_refs[*as]; }
 static NTSTATUS BoDrainPinsLocked(A740_BO *b, ULONGLONG deadline)
 {
     assert(g_BoLock && b->VidMmPaging && !b->SubmitPins && deadline == 100u + MSM_BO_IDLE_TICKS);
-    return timeout ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+    ++drains;
+    if (timeout > 1) { --timeout; return STATUS_IO_TIMEOUT; } /* the GPU reset retired the fences: idle later */
+    return timeout == 1 && !recovering ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
 }
 #define BoDrainAccessLocked(b, a, d, r) BoDrainPinsLocked(b, d)
 static NTSTATUS HwAsMapMdl(A740_AS *as, ULONGLONG va, PMDL mdl, SIZE_T size, int ro, int coherent)
@@ -245,6 +250,7 @@ int main(void)
     }
     timeout = 1;
     assert(MsmBoVidMmCommitPages(&shell, a, &shell) == STATUS_IO_TIMEOUT);
+    assert(drains == 40 && sleeps == 38);                    /* a dead GPU still ends */
     assert(!shell.VidMmPaging && !shell.SubmitPins);
     timeout = 0;
     for (fail_vma = 1; fail_vma <= 70; ++fail_vma) {
@@ -279,6 +285,17 @@ int main(void)
     timeout = 1;
     assert(TgDestroyAllocation(NULL, &req) == STATUS_IO_TIMEOUT && !a->VidMmDestroyed);
     assert(shell.VidMmResident && !shell.VidMmPaging && !shell.SubmitPins);
+    /* One failed drain (GPU reset) must not reach the caller: eviction succeeds
+     * on the immediate second look; several failures only cost sleeps. */
+    for (int n = 2; n <= 5; ++n) {
+        recovering = 1; timeout = n; drains = sleeps = 0;
+        assert(NT_SUCCESS(MsmBoVidMmEvictPages(&shell, a)));
+        assert(drains == n && sleeps == n - 2 && !shell.VidMmPaging && !shell.SubmitPins);
+        assert(!shell.VidMmResident && !shell.Mdl && !g_VidMmResidentBytes);
+        for (unsigned i = 0; i < 70; ++i) assert(!v[i].PtesMapped && !active[i + 1]);
+        recovering = timeout = 0;
+        assert(NT_SUCCESS(MsmBoVidMmCommitPages(&shell, a, &shell)) && shell.VidMmResident);
+    }
     timeout = 0;
     A740_PROCESS *owner = calloc(1, sizeof(*owner));
     assert(owner);

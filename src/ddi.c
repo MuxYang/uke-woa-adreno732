@@ -2351,7 +2351,7 @@ static NTSTATUS VidMmUpdatePages(A740_ALLOCATION *Al, const DXGK_BUILDPAGINGBUFF
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *A)
+static NTSTATUS BuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *A)
 {
     A740_CMD *c;
 
@@ -2590,6 +2590,19 @@ static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUIL
         break;
     }
     return STATUS_SUCCESS;
+}
+
+/* Anything but success or a full DMA buffer is fatal to dxgmms2 (0x10E, 0xB).
+ * Put the reason on disk first; the minidump does not hold it. */
+static NTSTATUS APIENTRY TgBuildPagingBuffer(const HANDLE hAdapter, DXGKARG_BUILDPAGINGBUFFER *A)
+{
+    NTSTATUS st = BuildPagingBuffer(hAdapter, A);
+    if (!NT_SUCCESS(st) && st != STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER) {
+        LogPrint("ddi: BuildPagingBuffer op=%u FAILED 0x%08x, bugcheck 0x10E follows\n",
+                 (ULONG)A->Operation, st);
+        LogFlush();
+    }
+    return st;
 }
 
 
