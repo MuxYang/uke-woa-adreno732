@@ -6066,13 +6066,42 @@ VOID MsmBoDetachVidMmShell(A740_BO *Bo, A740_ALLOCATION *Backing)
 /* The allocation holds its BO reference until the last callback completes.
  * VidMmLock serializes page changes. Exclude new users under g_BoLock and
  * wait outside it so Submit can publish its fence and release its last pin. */
+/* BuildPagingBuffer has no legal way to report a busy GPU: dxgmms2 answers any
+ * such status with bugcheck 0x10E(0xB). A timed-out drain has usually just
+ * reset the GPU, which retires every old fence, yet still reports the timeout.
+ * Drain again until the BO is proven idle. VidMmPaging stays set in between so
+ * no new user gets in. Never unmap a BO that is not idle: when the limit is
+ * reached the error is returned as before. */
+#define MSM_VIDMM_DRAIN_TRIES 40u
+#define MSM_VIDMM_DRAIN_TICKS (20000ULL * 10000ULL)
 static NTSTATUS VidMmBeginPagingLocked(A740_BO *Bo)
 {
     NT_ASSERT(!Bo->VidMmPaging);
     Bo->VidMmPaging = TRUE;
-    ULONGLONG deadline = A740Time100ns() + MSM_BO_IDLE_TICKS;
-    NTSTATUS st = Bo->VidMmResident ? BoDrainAccessLocked(Bo, NULL, deadline, TRUE) :
-                                     BoDrainPinsLocked(Bo, deadline);
+    ULONGLONG start = A740Time100ns();
+    NTSTATUS st;
+    for (ULONG tries = 1;; ++tries) {
+        ULONGLONG deadline = A740Time100ns() + MSM_BO_IDLE_TICKS;
+        st = Bo->VidMmResident ? BoDrainAccessLocked(Bo, NULL, deadline, TRUE) :
+                                 BoDrainPinsLocked(Bo, deadline);
+        ULONGLONG spent = A740Time100ns() - start;
+        if (NT_SUCCESS(st)) {
+            if (tries > 1u)
+                LogPrint("msm: vidmm drain h=%u idle after %u tries (%llu ms)\n",
+                         Bo->Handle, tries, spent / 10000ULL);
+            break;
+        }
+        LogPrint("msm: vidmm drain h=%u try %u failed 0x%08x (%llu ms, pins=%u)\n",
+                 Bo->Handle, tries, st, spent / 10000ULL, Bo->SubmitPins);
+        if (tries >= MSM_VIDMM_DRAIN_TRIES || spent >= MSM_VIDMM_DRAIN_TICKS) break;
+        /* The first retry is immediate; later ones let a reset or power
+         * transition on another thread finish. */
+        if (tries > 1u) {
+            KeReleaseMutex(&g_BoLock, FALSE);
+            MsmSleepUs(100000u);
+            KeWaitForSingleObject(&g_BoLock, Executive, KernelMode, FALSE, NULL);
+        }
+    }
     if (!NT_SUCCESS(st)) Bo->VidMmPaging = FALSE;
     return st;
 }
